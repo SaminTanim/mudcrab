@@ -1479,6 +1479,10 @@ fn form_id_layout(record_type: &[u8; 4], tag: &[u8]) -> Option<FormIdLayout> {
         b"RNAM" | b"CNAM" | b"INAM" if record_type == b"NPC_" => Fixed(SINGLE),
         // NPC Traits links: both are optional FormIDs in the actor schema.
         b"WNAM" | b"TPLT" if record_type == b"NPC_" => Fixed(SINGLE),
+        // Leveled actor entry (level, padding, FormID, count) and its chance-none global. The
+        // actor model catalog follows a list that can only yield one NPC.
+        b"LVLO" if record_type == b"LVLN" => Fixed(&[(12, &[4])]),
+        b"LVLG" if record_type == b"LVLN" => Fixed(SINGLE),
         // xEdit 9fb016884bec138ea6c7b872cec831537d464c3e,
         // wbDefinitionsTES5.pas:9463-9468. Match the in-house actors schema.
         b"WKMV" | b"RNMV" | b"SWMV" | b"FLMV" | b"SNMV" | b"SPMV" if record_type == b"RACE" => {

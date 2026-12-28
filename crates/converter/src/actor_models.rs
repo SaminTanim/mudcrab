@@ -65,7 +65,7 @@ pub enum UnresolvedReason {
     WrongTypeTraitsTemplate,
     /// Use Traits chain contains an NPC more than once.
     TraitsTemplateCycle,
-    /// TPLT points at `LVLN`, whose NPC is selected at runtime.
+    /// TPLT points at an `LVLN` with more than one possible NPC, or one that may yield none.
     LeveledTraitsTemplate,
     /// The NPC's explicit WNAM override is zero.
     ZeroNpcSkinOverride,
@@ -397,13 +397,17 @@ fn traits_root(
             });
             return None;
         }
+        let mut next_id = template_id;
         match &template_record.record_type {
             b"LVLN" => {
-                catalog.diagnostics.push(ActorModelDiagnostic {
-                    npc_id,
-                    reason: UnresolvedReason::LeveledTraitsTemplate,
-                });
-                return None;
+                let Some(only) = sole_leveled_npc(template_id, records) else {
+                    catalog.diagnostics.push(ActorModelDiagnostic {
+                        npc_id,
+                        reason: UnresolvedReason::LeveledTraitsTemplate,
+                    });
+                    return None;
+                };
+                next_id = only;
             }
             b"NPC_" => {}
             _ => {
@@ -414,15 +418,67 @@ fn traits_root(
                 return None;
             }
         }
-        if !visited.insert(template_id) {
+        if !visited.insert(next_id) {
             catalog.diagnostics.push(ActorModelDiagnostic {
                 npc_id,
                 reason: UnresolvedReason::TraitsTemplateCycle,
             });
             return None;
         }
-        current = template_id;
+        current = next_id;
     }
+}
+
+/// The one `NPC_` a leveled actor list can yield, whatever the player's level and dice.
+///
+/// Every list reached, directly or through a nested list or a Use Traits template, must have no
+/// chance of yielding nothing (`LVLD`, `LVLG`) and an entry at level 1, and every path must end at
+/// the same `NPC_`. Returns `None` when there is a choice to make or a link is unusable.
+fn sole_leveled_npc(list_id: u32, records: &HashMap<u32, RawRecord>) -> Option<u32> {
+    let mut pending = vec![list_id];
+    // Shared lists are walked once, which also bounds a self-referencing list.
+    let mut seen = HashSet::new();
+    let mut only = None;
+    while let Some(id) = pending.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let record = records.get(&id).filter(|record| !record.is_deleted())?;
+        let view = SubrecordView::new(&record.subrecords);
+        match &record.record_type {
+            b"LVLN" => {
+                if view
+                    .find(b"LVLD")
+                    .is_some_and(|data| data.first() != Some(&0))
+                    || view.get_form_id(b"LVLG").is_some_and(|global| global != 0)
+                {
+                    return None;
+                }
+                let mut lowest_level = None;
+                for (_, data) in record.subrecords.iter().filter(|(tag, _)| tag == b"LVLO") {
+                    // Level (u16), padding, FormID, then the count.
+                    let level = u16::from_le_bytes(data.get(..2)?.try_into().ok()?);
+                    let entry = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+                    lowest_level =
+                        Some(lowest_level.map_or(level, |lowest: u16| lowest.min(level)));
+                    pending.push(entry);
+                }
+                if lowest_level? > 1 {
+                    return None;
+                }
+            }
+            b"NPC_" if traits_enabled(&view) => {
+                pending.push(view.get_form_id(b"TPLT").filter(|id| *id != 0)?);
+            }
+            b"NPC_" => {
+                if only.replace(id).is_some_and(|other| other != id) {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    only
 }
 
 fn traits_enabled(view: &SubrecordView<'_>) -> bool {

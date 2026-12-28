@@ -340,6 +340,70 @@ fn zero_deleted_and_wrong_type_npc_skin_overrides_fall_back_precisely() {
     }
 }
 
+fn leveled_list(id: u32, chance_none: u8, entries: &[(u16, u32)]) -> Vec<u8> {
+    let mut fields = vec![(b"LVLD", vec![chance_none])];
+    for &(level, form_id) in entries {
+        let mut entry = Vec::new();
+        entry.extend(level.to_le_bytes());
+        entry.extend([0, 0]);
+        entry.extend(form_id.to_le_bytes());
+        entry.extend(1u32.to_le_bytes());
+        fields.push((b"LVLO", entry));
+    }
+    items::record(b"LVLN", id, &fields)
+}
+
+#[test]
+fn leveled_template_resolves_only_when_one_npc_is_possible() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut records = vec![
+        items::npc(0x500, 0x200, false),
+        items::npc(0x501, 0x200, false),
+        // Resolved: one entry, the same NPC at two levels, and a nested list plus a template.
+        leveled_list(0x600, 0, &[(1, 0x500)]),
+        leveled_list(0x601, 0, &[(1, 0x500), (10, 0x500)]),
+        templated_npc(0x502, 0x200, false, true, Some(0x500), None),
+        leveled_list(0x602, 0, &[(1, 0x600), (5, 0x502)]),
+        // Left unresolved.
+        leveled_list(0x603, 0, &[(1, 0x500), (1, 0x501)]),
+        leveled_list(0x604, 25, &[(1, 0x500)]),
+        leveled_list(0x605, 0, &[(5, 0x500)]),
+        leveled_list(0x606, 0, &[(1, 0x606)]),
+        leveled_list(0x607, 0, &[(1, 0x500), (1, 0x999)]),
+    ];
+    let resolved = [(0x100, 0x600), (0x101, 0x601), (0x102, 0x602)];
+    let unresolved = [
+        (0x103, 0x603),
+        (0x104, 0x604),
+        (0x105, 0x605),
+        (0x106, 0x606),
+        (0x107, 0x607),
+    ];
+    for &(npc, list) in resolved.iter().chain(&unresolved) {
+        // The templating NPC's own race must not be used in either case.
+        records.push(templated_npc(npc, 0x999, false, true, Some(list), None));
+    }
+    records.extend(nord_body_only(0x300));
+    let path = write_plugin(directory.path(), "Skyrim.esm", &records);
+
+    let catalog = resolve(&path);
+    let row = |id| catalog.models.iter().find(|row| row.id == id).unwrap();
+    for (id, _) in resolved {
+        assert_eq!(row(id).race_id, 0x200, "{id:#x}");
+        assert_eq!(row(id).resolution, "body_head", "{id:#x}");
+    }
+    for (id, _) in unresolved {
+        assert_eq!(row(id).resolution, "unresolved", "{id:#x}");
+        assert!(
+            catalog.diagnostics.iter().any(|diagnostic| {
+                diagnostic.npc_id == id
+                    && diagnostic.reason == UnresolvedReason::LeveledTraitsTemplate
+            }),
+            "{id:#x}"
+        );
+    }
+}
+
 #[test]
 fn unresolved_traits_targets_keep_one_empty_row_with_specific_diagnostic() {
     let directory = tempfile::tempdir().unwrap();
