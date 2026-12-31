@@ -50,8 +50,16 @@ const LOD_CHUNK_MAX_RETRIES: u8 = 3;
 const LOD_CHUNK_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const LOD_CHUNK_RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
 const MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS: usize = 32;
-const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
-const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
+const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 1_500;
+/// Each step's share of a frame while the world is still loading.
+const TERRAIN_BATCH_LOADING_BUDGET_MICROS: u64 = 50_000;
+/// A selection refresh this long puts off batch activation to a later frame.
+const REFRESH_BUSY_MICROS: u128 = 2_000;
+/// Batching is background work: it starts nothing this far into a frame's commit window.
+const TERRAIN_BATCH_WINDOW_MICROS: u64 = 6_000;
+/// Batch preparation this long puts off another step of batching to a later frame.
+const TERRAIN_BATCH_BUSY_MICROS: u128 = 500;
+const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 1_024;
 
 /// Test override for [`TERRAIN_BATCH_FRAME_BUDGET_MICROS`] when running [`update_terrain_lod_visibility`].
 #[derive(Resource, Clone, Copy, Debug)]
@@ -92,7 +100,10 @@ impl SplitTests {
         held: &HashSet<TerrainBlock>,
     ) -> Option<LodTier> {
         let origin = self.origin;
-        let tier = distances.terrain_within_view_reach(camera, cell).then(|| {
+        if !distances.terrain_within_view_reach(camera, cell) {
+            return None;
+        }
+        let tier = {
             distances.terrain_tier_walk(cell, origin, |block| {
                 let splits = *self
                     .answers
@@ -100,7 +111,7 @@ impl SplitTests {
                     .or_insert_with(|| distances.terrain_block_splits(camera, origin, block));
                 splits && !held.contains(&block)
             })
-        })?;
+        };
         self.decided
             .insert(TerrainBlock::containing(cell, origin, tier.side_cells()));
         Some(tier)
@@ -191,12 +202,21 @@ pub(super) struct LodStreaming {
     queued_retry_chunks: HashSet<ChunkKey>,
     build_identity: Option<String>,
     pub(super) visibility_dirty: bool,
+    /// A batch was installed whose masks were prepared from an older selection.
+    batch_masks_stale: bool,
     submission_dirty: bool,
     // Exact generational source IDs replaced after the previous selector pass. Both removal
     // streams consume this set once on the next pass, even if one stream has no matching event.
     replaced_source_quadrants: HashSet<Entity>,
     visibility_revision: u64,
     terrain_batch_commit_used: bool,
+    /// This frame's batch preparation was costly enough that activation should wait a frame.
+    terrain_batch_frame_busy: bool,
+    /// A loading phase is active, so batching may use whole frames.
+    terrain_batch_loading: bool,
+    terrain_batch_pending_gpu_chunks: usize,
+    /// Activation waited in the previous frame, so it does not wait again.
+    terrain_batch_activation_waited: bool,
     split_tests: SplitTests,
     /// The blocks that the last selection kept whole ([`resolve_holds`]).
     held_blocks: HashSet<TerrainBlock>,
@@ -224,7 +244,6 @@ pub(super) struct LodStreaming {
     terrain_batch_fallback_chunks: u64,
     terrain_batch_pending_cpu_chunks: usize,
     terrain_batch_completion_report: Option<(u64, u64, u64)>,
-    terrain_batch_controls_warned: bool,
 }
 
 impl Default for LodStreaming {
@@ -242,10 +261,15 @@ impl Default for LodStreaming {
             queued_retry_chunks: HashSet::new(),
             build_identity: None,
             visibility_dirty: false,
+            batch_masks_stale: false,
             submission_dirty: false,
             replaced_source_quadrants: HashSet::new(),
             visibility_revision: 0,
             terrain_batch_commit_used: false,
+            terrain_batch_frame_busy: false,
+            terrain_batch_loading: false,
+            terrain_batch_pending_gpu_chunks: 0,
+            terrain_batch_activation_waited: false,
             split_tests: SplitTests::default(),
             held_blocks: HashSet::new(),
             applied_selection: AppliedSelection::default(),
@@ -262,12 +286,16 @@ impl Default for LodStreaming {
             terrain_batch_fallback_chunks: 0,
             terrain_batch_pending_cpu_chunks: 0,
             terrain_batch_completion_report: None,
-            terrain_batch_controls_warned: false,
         }
     }
 }
 
 impl LodStreaming {
+    /// Whether distant terrain chunks are waiting to be merged or for their merged meshes.
+    pub(super) fn terrain_merging(&self) -> bool {
+        self.terrain_batch_pending_cpu_chunks != 0 || self.terrain_batch_pending_gpu_chunks != 0
+    }
+
     pub(super) fn near_terrain_overlay<'a>(
         &self,
         overlays: &'a Query<&TerrainLodOverlay>,
@@ -638,8 +666,7 @@ fn keep_resident_chunk(
         )
 }
 
-/// The selection of one refresh by quadrant (cell, quadrant index).
-type AppliedSelection = HashMap<(IVec2, u8), Option<LodTier>, bevy::platform::hash::FixedHasher>;
+use super::quadrant_grid::{AppliedSelection, QuadrantGrid};
 
 /// Whether the last selection drew a quadrant of the chunk's own tier in the cells that the chunk
 /// covers.
@@ -652,8 +679,7 @@ fn chunk_is_drawn(key: ChunkKey, origin: LodOrigin, applied: &AppliedSelection) 
             let (Ok(x), Ok(y)) = (i32::try_from(min_x + dx), i32::try_from(min_y + dy)) else {
                 return false;
             };
-            (0..4u8)
-                .any(|quadrant| applied.get(&(IVec2::new(x, y), quadrant)) == Some(&Some(key.tier)))
+            (0..4u8).any(|quadrant| applied.draws((IVec2::new(x, y), quadrant), key.tier))
         })
     })
 }
@@ -1437,35 +1463,23 @@ pub(super) fn batch_ready_lod_chunks(
     )>,
     mut streaming: ResMut<LodStreaming>,
     mut profiler: ResMut<ProfilingState>,
+    mut runtime: Option<ResMut<super::runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
 ) {
+    let loading = loading_phase
+        .as_deref()
+        .is_some_and(super::LoadingPhase::is_active);
+    let budget_open = |budget: &StreamingCommitBudget, max: u64| {
+        loading || terrain_batch_time_available(budget, max)
+    };
+    streaming.terrain_batch_loading = loading;
     streaming.terrain_batch_commit_used = false;
+    streaming.terrain_batch_frame_busy = false;
+    profiler.record_elapsed("exp/window_at_batching", budget.frame_started);
     let pending_dispatch = pending.iter().len();
     let mut in_flight_count = in_flight.iter().len();
     let pending_cpu = pending_dispatch + in_flight_count;
     let pending_gpu = activation.pending_count();
-    // Derived batches retain source scene assets and allocate additional meshes outside the
-    // scene-admission ledger. While request controls are enabled, the original hierarchy stays
-    // active and no batch is activated. Fixed mode can batch when request controls are off.
-    if requests::enabled(&config) {
-        if pending_cpu != 0 && !streaming.terrain_batch_controls_warned {
-            warn!(
-                "terrain LOD batching disabled with streaming admission/control limits; original meshes remain active until generated retained-byte reservations are supported"
-            );
-            streaming.terrain_batch_controls_warned = true;
-        }
-        for (entity, _, _) in &pending {
-            commands
-                .entity(entity)
-                .remove::<terrain_batching::PendingLodTerrainBatching>();
-        }
-        for (entity, _, _) in &in_flight {
-            commands
-                .entity(entity)
-                .remove::<terrain_batching::LodTerrainBatchTask>();
-        }
-        record_terrain_batch_progress(&mut streaming, &mut profiler, 0, pending_gpu);
-        return;
-    }
     record_terrain_batch_progress(&mut streaming, &mut profiler, pending_cpu, pending_gpu);
     if !preparation.has_render_backend() {
         for (entity, _, _) in &pending {
@@ -1480,14 +1494,24 @@ pub(super) fn batch_ready_lod_chunks(
         }
         return;
     }
-    if !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame) {
+    if !budget_open(&budget, config.max_commit_micros_per_frame) {
         return;
     }
 
     let started = Instant::now();
-    let batch_budget_micros = config
-        .max_commit_micros_per_frame
-        .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+    let (batch_budget_micros, busy_micros) = if loading {
+        (
+            TERRAIN_BATCH_LOADING_BUDGET_MICROS,
+            u128::from(TERRAIN_BATCH_LOADING_BUDGET_MICROS),
+        )
+    } else {
+        (
+            config
+                .max_commit_micros_per_frame
+                .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS),
+            TERRAIN_BATCH_BUSY_MICROS,
+        )
+    };
 
     let mut finished: Vec<_> = in_flight
         .iter()
@@ -1505,7 +1529,7 @@ pub(super) fn batch_ready_lod_chunks(
     for (_, key, entity) in finished {
         if installed_or_failed > 0
             && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
-                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+                || !budget_open(&budget, config.max_commit_micros_per_frame))
         {
             break;
         }
@@ -1522,6 +1546,7 @@ pub(super) fn batch_ready_lod_chunks(
                 streaming.terrain_batch_prepared_chunks += 1;
                 profiler.increment("lod/terrain_batch_chunks_prepared", 1);
                 profiler.increment("lod/terrain_batches_created", batches.len() as u64);
+                let exp_t = Instant::now();
                 terrain_batching::install(
                     entity,
                     source,
@@ -1531,9 +1556,12 @@ pub(super) fn batch_ready_lod_chunks(
                     &mut meshes,
                     preparation.upload_readiness(),
                 );
+                profiler.record_elapsed("exp/batch_install", exp_t);
                 streaming.submission_dirty = true;
                 if prepared_visibility_revision != streaming.visibility_revision {
-                    streaming.visibility_dirty = true;
+                    // Its sources still answer for its quadrants, so the selection stands. Only
+                    // the new batch's masks have to follow it.
+                    streaming.batch_masks_stale = true;
                 }
                 budget.commits = budget.commits.saturating_add(1);
                 committed += 1;
@@ -1559,19 +1587,39 @@ pub(super) fn batch_ready_lod_chunks(
 
     let mut dispatched_or_failed = 0usize;
     for (_, key, entity) in queued {
-        if in_flight_count >= MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS {
+        if in_flight_count >= MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS
+            || started.elapsed().as_micros() >= busy_micros
+        {
             break;
         }
         if (installed_or_failed > 0 || dispatched_or_failed > 0)
             && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
-                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+                || !budget_open(&budget, config.max_commit_micros_per_frame))
         {
             break;
         }
         let Ok((_, _, item)) = pending.get(entity) else {
             continue;
         };
-        match preparation.start_task(
+        // The merged meshes are allocated while the source scene is still retained. A denied
+        // chunk keeps drawing its original meshes.
+        if let Some(runtime) = runtime.as_deref_mut() {
+            let exp_t = Instant::now();
+            let (resident, transient) =
+                preparation.estimate(&item.patches, &children, &mesh_handles, &meshes);
+            profiler.record_elapsed("exp/batch_estimate", exp_t);
+            if !runtime.reserve_terrain_batch(entity, resident, transient) {
+                streaming.terrain_batch_fallback_chunks += 1;
+                profiler.increment("lod/terrain_batch_chunks_denied", 1);
+                commands
+                    .entity(entity)
+                    .remove::<terrain_batching::PendingLodTerrainBatching>();
+                dispatched_or_failed += 1;
+                continue;
+            }
+        }
+        let exp_t = Instant::now();
+        let started_task = preparation.start_task(
             entity,
             item.source.clone(),
             streaming.visibility_revision,
@@ -1580,7 +1628,9 @@ pub(super) fn batch_ready_lod_chunks(
             &names,
             &mesh_handles,
             &meshes,
-        ) {
+        );
+        profiler.record_elapsed("exp/batch_start", exp_t);
+        match started_task {
             Ok(task) => {
                 commands
                     .entity(entity)
@@ -1607,6 +1657,8 @@ pub(super) fn batch_ready_lod_chunks(
         profiler.increment("lod/terrain_batch_chunks_committed", committed);
     }
     if installed_or_failed > 0 || dispatched_or_failed > 0 {
+        streaming.terrain_batch_frame_busy =
+            started.elapsed().as_micros() >= TERRAIN_BATCH_BUSY_MICROS;
         profiler.record_elapsed("lod/terrain_batch_commit", started);
     }
 }
@@ -1618,6 +1670,7 @@ fn record_terrain_batch_progress(
     pending_gpu: usize,
 ) {
     streaming.terrain_batch_pending_cpu_chunks = pending_cpu;
+    streaming.terrain_batch_pending_gpu_chunks = pending_gpu;
     profiler.set_gauge("lod/pending_terrain_batch_chunks", pending_cpu as f64);
     profiler.set_gauge(
         "lod/pending_initial_terrain_upload_chunks",
@@ -1649,7 +1702,8 @@ fn record_terrain_batch_progress(
 }
 
 fn terrain_batch_time_available(budget: &StreamingCommitBudget, max_micros: u64) -> bool {
-    budget.frame_started.elapsed().as_micros() < u128::from(max_micros)
+    budget.frame_started.elapsed().as_micros()
+        < u128::from(max_micros.min(TERRAIN_BATCH_WINDOW_MICROS))
 }
 
 /// One terrain patch that is ready to draw, as the index remembers it.
@@ -1701,8 +1755,15 @@ pub(super) struct TerrainLodIndex {
     quadrants: HashMap<(IVec2, u8), QuadrantPatches>,
     /// Quadrants whose patches changed since their visibility was last applied.
     changed: HashSet<(IVec2, u8)>,
-    /// Quadrants that retained batches covered at the last refresh: the next refresh's capacity.
-    batch_quadrants: usize,
+    /// The tiers that retained batches offer per quadrant. Rebuilt by each refresh; kept for its
+    /// allocation.
+    batch_available: QuadrantGrid,
+    /// The patches behind `batch_available`, or `None` when the set of drawing batches changed.
+    batch_ready_patches: Option<usize>,
+    /// The land-hide quadrants. Rebuilt by each refresh; kept for its allocation.
+    hidden_quadrants: QuadrantGrid,
+    /// The selection before the applied one, kept for its allocation.
+    spare_selection: AppliedSelection,
     ready_lod_patches: usize,
     visible_lod_patches: usize,
     /// Level-32 chunks drawn whole, by their block node.
@@ -1720,13 +1781,16 @@ struct BlockAvailability {
 }
 
 impl BlockAvailability {
+    fn anchor(&self, cell: IVec2) -> IVec2 {
+        (cell - self.origin).div_euclid(IVec2::splat(LodTier::Tier32.side_cells()))
+    }
+
     /// The availability bit of the level-32 tier at `cell`, or 0.
     fn bits(&self, cell: IVec2) -> u8 {
         if self.ready.is_empty() {
             return 0;
         }
-        let anchor = (cell - self.origin).div_euclid(IVec2::splat(LodTier::Tier32.side_cells()));
-        if self.ready.contains(&anchor) {
+        if self.ready.contains(&self.anchor(cell)) {
             LodTier::Tier32 as u8
         } else {
             0
@@ -1827,7 +1891,7 @@ fn block_was_drawn(
     (0..block.level()).any(|dy| {
         (0..block.level()).any(|dx| {
             let cell = min + IVec2::new(dx, dy);
-            (0..4u8).any(|quadrant| applied.get(&(cell, quadrant)) == Some(&Some(tier)))
+            (0..4u8).any(|quadrant| applied.draws((cell, quadrant), tier))
         })
     })
 }
@@ -1882,9 +1946,9 @@ fn apply_quadrant_selection(
     quadrant: &mut QuadrantPatches,
     wanted: Option<LodTier>,
     apply: bool,
-    batch_available: &HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher>,
+    batch_available: &QuadrantGrid,
     blocks: &BlockAvailability,
-    hidden_quadrants: &HashSet<(IVec2, u8)>,
+    hidden_quadrants: &QuadrantGrid,
     patch_visibility: &mut Query<&mut Visibility, LodPatchFilter>,
     visible_total: &mut usize,
 ) -> bool {
@@ -1894,9 +1958,9 @@ fn apply_quadrant_selection(
         .lod
         .iter()
         .fold(0u8, |bits, (tier, _)| bits | *tier as u8)
-        | batch_available.get(&key).copied().unwrap_or(0);
+        | batch_available.get(key);
     let available = available | blocks.bits(key.0);
-    let selected = if hidden_quadrants.contains(&key) {
+    let selected = if hidden_quadrants.get(key) != 0 {
         None
     } else {
         select_tier_for_wanted(wanted, available)
@@ -1984,6 +2048,9 @@ pub(super) fn update_terrain_lod_visibility(
     mut profiler: ResMut<ProfilingState>,
 ) {
     let started = Instant::now();
+    if let Some(budget) = budget.as_deref() {
+        profiler.record_elapsed("exp/window_at_visibility", budget.frame_started);
+    }
     let replaced_sources = std::mem::take(&mut streaming.p1().replaced_source_quadrants);
     // Drain the readers completely before expiring the transfer set. Removals the transfer set
     // vouches for leave the index quietly; any other coverage/readiness removal outside near
@@ -2133,43 +2200,49 @@ pub(super) fn update_terrain_lod_visibility(
     // The index's own change set joins the semantic event flags: a patch that just became ready
     // or departed is exactly what a refresh exists to apply.
     let refresh = full_refresh || real_removals || !index.changed.is_empty();
+    let (exp_blocks_changed, exp_index_changed) = (index.blocks_changed, index.changed.len());
     let submission_dirty = streaming.p0().submission_dirty;
+    let masks_stale = streaming.p0().batch_masks_stale;
     {
         let mut state = streaming.p1();
         state.submission_dirty = false;
         // A dirty flag can only exist when it forced this refresh, or it was set while no camera
         // could run selection; either way it is consumed now that a pass is possible.
         state.visibility_dirty = false;
+        state.batch_masks_stale = false;
     }
     if refresh {
         // Retained batches keep drawing their members' tiers until finalize; for quadrants the
         // index no longer holds, their member masks are the only availability left.
-        let mut batch_available: HashMap<(IVec2, u8), u8, bevy::platform::hash::FixedHasher> =
-            HashMap::with_capacity_and_hasher(
-                index.batch_quadrants,
-                bevy::platform::hash::FixedHasher,
-            );
-        let mut batch_ready_patches = 0usize;
-        for coverage in batches.coverage() {
-            if let Some(tier) = coverage.tier {
-                *batch_available
-                    .entry((coverage.grid, coverage.quadrant))
-                    .or_default() |= tier as u8;
-                batch_ready_patches += 1;
-            }
+        let mut batch_available = std::mem::take(&mut index.batch_available);
+        if force_apply || batches_removed || real_removals {
+            index.batch_ready_patches = None;
         }
+        let exp_t = Instant::now();
+        let batch_ready_patches = index.batch_ready_patches.unwrap_or_else(|| {
+            batch_available.clear();
+            let mut ready = 0usize;
+            for coverage in batches.coverage() {
+                if let Some(tier) = coverage.tier {
+                    *batch_available.get_mut((coverage.grid, coverage.quadrant)) |= tier as u8;
+                    ready += 1;
+                }
+            }
+            ready
+        });
+        index.batch_ready_patches = Some(batch_ready_patches);
 
+        profiler.record_elapsed("exp/vis_available", exp_t);
+        let exp_t = Instant::now();
         // Quadrants hidden by `XCLC` land-hide flags without a `TerrainPatch` or
         // `MergedTerrainCoverage` stay suppressed so intentional ground holes remain open.
-        let hidden_quadrants: HashSet<(IVec2, u8)> = hidden_terrain
-            .quadrants
-            .iter()
-            .flat_map(|coverage| {
-                (0..4u8)
-                    .filter(move |&quadrant| (coverage.mask & (1 << quadrant)) != 0)
-                    .map(move |quadrant| (coverage.grid, quadrant))
-            })
-            .collect();
+        let mut hidden_quadrants = std::mem::take(&mut index.hidden_quadrants);
+        hidden_quadrants.clear();
+        for coverage in &hidden_terrain.quadrants {
+            for quadrant in (0..4u8).filter(|quadrant| coverage.mask & (1 << quadrant) != 0) {
+                *hidden_quadrants.get_mut((coverage.grid, quadrant)) = 1;
+            }
+        }
         let index = &mut *index;
         index.blocks_changed = false;
         // A whole block cannot hide one quadrant. A block that holds a land-hide quadrant is not
@@ -2181,11 +2254,8 @@ pub(super) fn update_terrain_lod_visibility(
             .map(|coverage| coverage.anchor)
             .filter(|anchor| !blocked_blocks.contains(anchor))
             .collect();
-        index.batch_quadrants = batch_available.len();
         let changed = std::mem::take(&mut index.changed);
         let mut visible_patches = index.visible_lod_patches;
-        let mut cell_tiers: HashMap<IVec2, Option<LodTier>, bevy::platform::hash::FixedHasher> =
-            HashMap::with_hasher(bevy::platform::hash::FixedHasher);
         // A full refresh records its split tests afresh. A partial one only runs while every
         // recorded answer still holds, so it adds to them.
         let mut split_tests = std::mem::take(&mut streaming.p1().split_tests);
@@ -2195,10 +2265,25 @@ pub(super) fn update_terrain_lod_visibility(
             split_tests.origin = grid_origin;
             split_tests.camera_cell = camera_cell(camera_pos);
         }
+        // Every cell of a finest tested block walks the same split tests; only the view reach is
+        // decided per cell.
+        let mut walked: bevy::platform::collections::HashMap<TerrainBlock, Option<LodTier>> =
+            default();
+        let mut last_walk: Option<(TerrainBlock, Option<LodTier>)> = None;
         let mut wanted_for_cell = |cell: IVec2| -> Option<LodTier> {
-            *cell_tiers
-                .entry(cell)
-                .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell, &held))
+            if !distances.terrain_within_view_reach(camera_pos, cell) {
+                return None;
+            }
+            let finest = TerrainBlock::containing(cell, grid_origin, LodTier::Tier8.side_cells());
+            // Neighbouring cells usually share the block.
+            if let Some((_, tier)) = last_walk.filter(|(block, _)| *block == finest) {
+                return tier;
+            }
+            let tier = *walked
+                .entry(finest)
+                .or_insert_with(|| split_tests.tier(&distances, camera_pos, cell, &held));
+            last_walk = Some((finest, tier));
+            tier
         };
         // A ready block is an available tier only where it draws: it draws when it is the wanted
         // tier at its nearest cell. A block splits as a whole, so every cell of it wants the same
@@ -2282,34 +2367,55 @@ pub(super) fn update_terrain_lod_visibility(
             visible_blocks += usize::from(draws);
         }
 
+        profiler.record_elapsed("exp/vis_quadrants", exp_t);
+        let exp_t = Instant::now();
         // The batch selector takes the index's answer for every quadrant it still holds, plus a
         // fresh selection from retained member tiers alone for batch-only quadrants whose
         // sources were already finalized away.
-        let mut selected: HashMap<(IVec2, u8), Option<LodTier>, bevy::platform::hash::FixedHasher> =
-            HashMap::with_capacity_and_hasher(
-                index.quadrants.len() + batch_available.len(),
-                bevy::platform::hash::FixedHasher,
-            );
-        selected.extend(
-            index
-                .quadrants
-                .iter()
-                .map(|(key, quadrant)| (*key, quadrant.selected)),
-        );
-        for (&key, &available) in &batch_available {
-            selected.entry(key).or_insert_with(|| {
-                if hidden_quadrants.contains(&key) {
-                    return None;
+        let mut selected = std::mem::take(&mut index.spare_selection);
+        selected.clear();
+        let mut last_block = None;
+        for (cell, tiers) in batch_available.occupied() {
+            let wanted = wanted_for_cell(cell);
+            let anchor = blocks.anchor(cell);
+            let block = match last_block {
+                Some((last, bits)) if last == anchor => bits,
+                _ => blocks.bits(cell),
+            };
+            last_block = Some((anchor, block));
+            let hidden = hidden_quadrants.cell(cell);
+            // Nearly every cell has the same tiers in all of its quadrants.
+            if hidden == [0; 4] && tiers == [tiers[0]; 4] {
+                let tier = select_tier_for_wanted(wanted, tiers[0] | block);
+                selected.insert_cell(cell, tier);
+                continue;
+            }
+            for (quadrant, available) in (0u8..).zip(tiers) {
+                if available == 0 {
+                    continue;
                 }
-                let wanted = wanted_for_cell(key.0);
-                select_tier_for_wanted(wanted, available | blocks.bits(key.0))
-            });
+                let key = (cell, quadrant);
+                let tier = if hidden[usize::from(quadrant)] != 0 {
+                    None
+                } else {
+                    select_tier_for_wanted(wanted, available | block)
+                };
+                selected.insert(key, tier);
+            }
         }
+        for (key, quadrant) in &index.quadrants {
+            selected.insert(*key, quadrant.selected);
+        }
+        index.batch_available = batch_available;
+        index.hidden_quadrants = hidden_quadrants;
 
+        profiler.record_elapsed("exp/vis_selected", exp_t);
+        let exp_t = Instant::now();
         let (batched_quadrants, _, changed_batches) = batches.update(&selected);
+        profiler.record_elapsed("exp/vis_batches", exp_t);
         {
             let mut state = streaming.p1();
-            state.applied_selection = selected;
+            index.spare_selection = std::mem::replace(&mut state.applied_selection, selected);
             state.split_tests = split_tests;
             state.held_blocks = held;
             state.visibility_stream_radius = Some(config.stream_radius);
@@ -2323,6 +2429,26 @@ pub(super) fn update_terrain_lod_visibility(
         profiler.set_gauge("lod/ready_terrain_patches", ready_lod_patches as f64);
         profiler.set_gauge("lod/visible_terrain_patches", visible_total as f64);
         profiler.record_elapsed("lod/visibility", started);
+        info!(
+            took_us = started.elapsed().as_micros() as u64,
+            force_apply,
+            split_changed,
+            held_changed,
+            batches_removed,
+            hidden_changed,
+            blocks_changed = exp_blocks_changed,
+            real_removals,
+            index_changed = exp_index_changed,
+            commits = budget.as_deref().map_or(0, |budget| budget.commits),
+            changed_batches,
+            quadrants = index.quadrants.len(),
+            "EXP vis"
+        );
+    } else if masks_stale {
+        let masks_started = Instant::now();
+        let (_, _, changed) = batches.update(&streaming.p0().applied_selection);
+        profiler.increment("lod/terrain_batches_updated", changed as u64);
+        profiler.record_elapsed("lod/terrain_batch_masks", masks_started);
     } else if upload_completed {
         let upload_started = Instant::now();
         batches.finish_uploads();
@@ -2336,19 +2462,33 @@ pub(super) fn update_terrain_lod_visibility(
     if let Some(budget) = budget.as_deref_mut() {
         let max_commit_micros = config.max_commit_micros_per_frame;
         let mut state = streaming.p1();
-        if terrain_batch_time_available(budget, max_commit_micros) {
+        let loading = state.terrain_batch_loading;
+        let busy = state.terrain_batch_frame_busy
+            || (refresh && started.elapsed().as_micros() >= REFRESH_BUSY_MICROS);
+        let wait = !loading && busy && !state.terrain_batch_activation_waited;
+        state.terrain_batch_activation_waited = wait;
+        if !wait && (loading || terrain_batch_time_available(budget, max_commit_micros)) {
             let activation_started = Instant::now();
-            let frame_budget_micros =
-                batches.finalize_budget_micros(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
-            let finalize_budget_micros = max_commit_micros.min(frame_budget_micros);
+            let (max_commit_micros, finalize_budget_micros, max_patches) = if loading {
+                (u64::MAX, TERRAIN_BATCH_LOADING_BUDGET_MICROS, usize::MAX)
+            } else {
+                let frame_budget_micros =
+                    batches.finalize_budget_micros(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+                (
+                    max_commit_micros,
+                    max_commit_micros.min(frame_budget_micros),
+                    TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME,
+                )
+            };
             let finalized = batches.finalize_within_budget(
                 &mut state.replaced_source_quadrants,
                 budget.frame_started,
                 max_commit_micros,
                 finalize_budget_micros,
-                TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME,
+                max_patches,
             );
             if finalized > 0 {
+                index.batch_ready_patches = None;
                 state.terrain_batch_commit_used = true;
                 state.terrain_batch_activated_chunks += finalized as u64;
                 budget.commits = budget.commits.saturating_add(finalized);

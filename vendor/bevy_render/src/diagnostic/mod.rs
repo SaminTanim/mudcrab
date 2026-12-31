@@ -122,11 +122,19 @@ fn finish_diagnostics_frame(
     mut recorder: ResMut<DiagnosticsRecorder>,
     render_device: Res<RenderDevice>,
     mutex: Res<RenderDiagnosticsMutex>,
+    tail: Option<ResMut<crate::renderer::FrameTail>>,
 ) {
     let mutex = mutex.0.clone();
-    recorder.finish_frame(&render_device, move |diagnostics| {
+    let map = recorder.finish_frame_unmapped(&render_device, move |diagnostics| {
         *mutex.lock().unwrap() = Some(diagnostics);
     });
+    // mudcrab: a buffer may only be mapped after the submission that writes it.
+    if let Some(map) = map {
+        match tail {
+            Some(mut tail) => tail.after_submit(map),
+            None => map(),
+        }
+    }
 }
 
 /// Allows recording diagnostic spans.

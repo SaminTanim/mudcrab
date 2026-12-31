@@ -2535,14 +2535,18 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
 
             // Write the various buffers to the GPU.
 
-            batch_set
-                .gpu_buffers
-                .render_binned_mesh_instance_buffer
-                .write_buffer(&render_device, &render_queue);
-            batch_set
-                .gpu_buffers
-                .bin_index_to_indirect_parameters_offset_buffer
-                .write_buffer(&render_device, &render_queue);
+            // mudcrab: these buffers persist from frame to frame, so only changes are written.
+            let gpu_buffers = &mut batch_set.gpu_buffers;
+            if mem::take(&mut gpu_buffers.mesh_instances_dirty) {
+                gpu_buffers
+                    .render_binned_mesh_instance_buffer
+                    .write_buffer(&render_device, &render_queue);
+            }
+            if mem::take(&mut gpu_buffers.indirect_parameters_offsets_dirty) {
+                gpu_buffers
+                    .bin_index_to_indirect_parameters_offset_buffer
+                    .write_buffer(&render_device, &render_queue);
+            }
 
             let (
                 Some(render_bin_entry_buffer),

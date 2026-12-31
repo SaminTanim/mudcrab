@@ -91,6 +91,11 @@ impl ExtractedWindow {
         self.swap_chain_texture_view.is_some() && self.swap_chain_texture.is_some()
     }
 
+    /// mudcrab: gives up the acquired texture, for the caller to present after its submission.
+    pub(crate) fn take_swapchain_texture(&mut self) -> Option<SurfaceTexture> {
+        self.swap_chain_texture.take()
+    }
+
     pub fn present(&mut self) {
         if let Some(surface_texture) = self.swap_chain_texture.take() {
             // TODO(clean): winit docs recommends calling pre_present_notify before this.

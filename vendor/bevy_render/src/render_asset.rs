@@ -238,6 +238,9 @@ impl<A: RenderAsset> RenderAssets<A> {
     }
 }
 
+// mudcrab: see `extract_render_asset`.
+const MAX_COPIED_IMAGE_BYTES_PER_FRAME: usize = 8 * 1024 * 1024;
+
 #[derive(Resource)]
 struct CachedExtractRenderAssetSystemState<A: RenderAsset> {
     state: SystemState<(
@@ -282,12 +285,23 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
     mut extracted_assets: ResMut<ExtractedAssets<A>>,
     mut main_world: ResMut<MainWorld>,
     mut needs_extracting: Local<HashSet<AssetId<A::SourceAsset>>>,
+    mut deferred_modified: Local<HashSet<AssetId<A::SourceAsset>>>,
 ) {
     extracted_assets.extracted.clear();
     extracted_assets.removed.clear();
     extracted_assets.modified.clear();
     extracted_assets.added.clear();
-    needs_extracting.clear();
+    // mudcrab: `needs_extracting` still holds the images that were over the last frame's budget.
+    extracted_assets.modified.extend(deferred_modified.drain());
+    // An image that stays readable is copied whole while both worlds wait. Follow the upload budget
+    // here too, so that many images arriving at once are copied over several frames.
+    let copy_budget = (core::any::TypeId::of::<A::SourceAsset>()
+        == core::any::TypeId::of::<bevy_image::Image>()
+        && std::env::var_os("MUDCRAB_EXP_NO_COPY_BUDGET").is_none())
+    .then(|| main_world.get_resource::<RenderAssetBytesPerFrame>()?.max_bytes)
+    .flatten()
+    .map(|bytes| bytes.min(MAX_COPIED_IMAGE_BYTES_PER_FRAME));
+    let mut copied_bytes = 0;
 
     let reextract_ids = to_reextract
         .as_mut()
@@ -330,9 +344,23 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
                 }
             }
 
-            for id in needs_extracting.drain() {
+            for id in core::mem::take(&mut *needs_extracting) {
                 if let Some(asset) = assets.get(id) {
                     let asset_usage = A::asset_usage(asset);
+                    if let Some(budget) = copy_budget
+                        && asset_usage != RenderAssetUsages::RENDER_WORLD
+                    {
+                        // Small images and render targets never wait.
+                        let bytes = A::byte_len(asset).filter(|bytes| *bytes > 64 * 1024);
+                        if bytes.is_some() && copied_bytes >= budget {
+                            needs_extracting.insert(id);
+                            if extracted_assets.modified.remove(&id) {
+                                deferred_modified.insert(id);
+                            }
+                            continue;
+                        }
+                        copied_bytes += bytes.unwrap_or(0);
+                    }
                     if asset_usage.contains(RenderAssetUsages::RENDER_WORLD) {
                         if asset_usage == RenderAssetUsages::RENDER_WORLD {
                             if let Some(asset) = assets.get_mut_untracked(id) {

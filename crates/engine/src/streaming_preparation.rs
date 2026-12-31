@@ -5,7 +5,10 @@
 
 use crate::{
     nif_depth::NifDepthMaterial,
-    nif_material::{NifNativeMaterialSource, NifSourceMaterial},
+    nif_material::{
+        EffectPaletteDepthMaterial, EffectPaletteDepthSource, EffectPaletteMaterial,
+        NifNativeMaterialSource, NifSourceMaterial,
+    },
     skin_material::{SkyrimSkinDepthMaterial, SkyrimSkinMaterial},
 };
 use bevy::{
@@ -312,6 +315,23 @@ fn extract_demands(
     extracted.request = bridge.request();
 }
 
+/// The stores of the effect palette materials, which draw fire, glow and similar surfaces.
+/// A missing store leaves a scene that uses its material unobserved.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EffectPaletteStores<'a> {
+    pub palette: Option<&'a Assets<EffectPaletteMaterial>>,
+    pub palette_depth: Option<&'a Assets<EffectPaletteDepthMaterial>>,
+}
+
+impl<'a> EffectPaletteStores<'a> {
+    pub fn from_world(world: &'a World) -> Self {
+        Self {
+            palette: world.get_resource(),
+            palette_depth: world.get_resource(),
+        }
+    }
+}
+
 /// Inspect a CPU-loaded scene once, before its placements are activated. The
 /// caller must wait for recursive CPU dependencies to finish before caching it.
 pub(crate) fn scene_dependencies_available(
@@ -320,13 +340,22 @@ pub(crate) fn scene_dependencies_available(
     depth_materials: Option<&Assets<NifDepthMaterial>>,
     skin_materials: Option<&Assets<SkyrimSkinMaterial>>,
     skin_depth_materials: Option<&Assets<SkyrimSkinDepthMaterial>>,
+    effects: EffectPaletteStores<'_>,
 ) -> bool {
     scene.world.iter_entities().all(|entity| {
         let standard = entity.get::<MeshMaterial3d<StandardMaterial>>();
         let depth = entity.get::<MeshMaterial3d<NifDepthMaterial>>();
         let skin = entity.get::<MeshMaterial3d<SkyrimSkinMaterial>>();
         let skin_depth = entity.get::<MeshMaterial3d<SkyrimSkinDepthMaterial>>();
-        if standard.is_none() && depth.is_none() && skin.is_none() && skin_depth.is_none() {
+        let palette = entity.get::<MeshMaterial3d<EffectPaletteMaterial>>();
+        let palette_depth = entity.get::<MeshMaterial3d<EffectPaletteDepthMaterial>>();
+        if standard.is_none()
+            && depth.is_none()
+            && skin.is_none()
+            && skin_depth.is_none()
+            && palette.is_none()
+            && palette_depth.is_none()
+        {
             // A mesh with an unrecognised binding is not an empty dependency
             // list. Its material and images need a typed observer before we
             // can release preparation or prove disposal.
@@ -342,6 +371,23 @@ pub(crate) fn scene_dependencies_available(
             && skin_depth.is_none_or(|material| {
                 skin_depth_materials.is_some_and(|assets| assets.contains(material.0.id()))
             })
+            && palette.is_none_or(|material| {
+                effects
+                    .palette
+                    .is_some_and(|assets| assets.contains(material.0.id()))
+            })
+            && palette_depth.is_none_or(|material| {
+                effects
+                    .palette_depth
+                    .is_some_and(|assets| assets.contains(material.0.id()))
+            })
+            && entity
+                .get::<EffectPaletteDepthSource>()
+                .is_none_or(|source| {
+                    effects
+                        .palette
+                        .is_some_and(|assets| assets.contains(source.0.id()))
+                })
             && entity
                 .get::<NifSourceMaterial>()
                 .is_none_or(|source| materials.contains(source.0.id()))
@@ -359,6 +405,7 @@ pub(crate) fn scene_demand(
     depth_materials: Option<&Assets<NifDepthMaterial>>,
     skin_materials: Option<&Assets<SkyrimSkinMaterial>>,
     skin_depth_materials: Option<&Assets<SkyrimSkinDepthMaterial>>,
+    effects: EffectPaletteStores<'_>,
 ) -> PreparationDemand {
     let mut demand = PreparationDemand {
         key,
@@ -370,6 +417,8 @@ pub(crate) fn scene_demand(
     let mut depth = Vec::new();
     let mut skin = Vec::new();
     let mut skin_depth = Vec::new();
+    let mut palette = Vec::new();
+    let mut palette_depth = Vec::new();
     for entity in scene.world.iter_entities() {
         if let Some(mesh) = entity.get::<Mesh3d>() {
             demand.meshes.push(mesh.0.id());
@@ -386,6 +435,15 @@ pub(crate) fn scene_demand(
         if let Some(material) = entity.get::<MeshMaterial3d<SkyrimSkinDepthMaterial>>() {
             skin_depth.push(material.0.id());
         }
+        if let Some(material) = entity.get::<MeshMaterial3d<EffectPaletteMaterial>>() {
+            palette.push(material.0.id());
+        }
+        if let Some(material) = entity.get::<MeshMaterial3d<EffectPaletteDepthMaterial>>() {
+            palette_depth.push(material.0.id());
+        }
+        if let Some(source) = entity.get::<EffectPaletteDepthSource>() {
+            palette.push(source.0.id());
+        }
         // Source and native base materials stay retained by the scene even when no
         // mesh binds them. Duplicate IDs collapse below, so a shared base is one claim.
         if let Some(source) = entity.get::<NifSourceMaterial>() {
@@ -400,6 +458,8 @@ pub(crate) fn scene_demand(
     normalize(&mut depth);
     normalize(&mut skin);
     normalize(&mut skin_depth);
+    normalize(&mut palette);
+    normalize(&mut palette_depth);
     for id in &standard {
         demand.materials.push((*id).into());
         if let Some(material) = materials.get(*id) {
@@ -430,6 +490,25 @@ pub(crate) fn scene_demand(
         for id in &skin_depth {
             demand.materials.push((*id).into());
             if let Some(material) = skin_depth_materials.get(*id) {
+                visit_material_images(&material.base.base, &mut demand.images);
+                visit_material_images(&material.base.extension, &mut demand.images);
+            }
+        }
+    }
+    // The palette image belongs to the extension, which `ExtendedMaterial` does not visit.
+    if let Some(palettes) = effects.palette {
+        for id in &palette {
+            demand.materials.push((*id).into());
+            if let Some(material) = palettes.get(*id) {
+                visit_material_images(&material.base, &mut demand.images);
+                visit_material_images(&material.extension, &mut demand.images);
+            }
+        }
+    }
+    if let Some(palettes) = effects.palette_depth {
+        for id in &palette_depth {
+            demand.materials.push((*id).into());
+            if let Some(material) = palettes.get(*id) {
                 visit_material_images(&material.base.base, &mut demand.images);
                 visit_material_images(&material.base.extension, &mut demand.images);
             }
@@ -632,6 +711,7 @@ fn resident_ranges_match(
 mod tests {
     use super::*;
     use crate::nif_depth::{DECAL, DEPTH_TEST, NifDepthState, depth_material};
+    use crate::nif_material::EffectPalette;
 
     fn empty(key: PreparationKey) -> PreparationDemand {
         PreparationDemand {
@@ -765,9 +845,14 @@ mod tests {
         }
         let scene = WorldAsset::new(scene_world);
         assert!(scene_dependencies_available(
-            &scene, &materials, None, None, None
+            &scene,
+            &materials,
+            None,
+            None,
+            None,
+            default()
         ));
-        let demand = scene_demand(key(), &scene, &materials, None, None, None);
+        let demand = scene_demand(key(), &scene, &materials, None, None, None, default());
         assert_eq!(demand.meshes, vec![mesh.id()]);
         assert_eq!(demand.materials, vec![material.id().untyped()]);
         assert_eq!(demand.images.len(), 2);
@@ -775,8 +860,86 @@ mod tests {
         assert!(demand.images.contains(&normal.id()));
         materials.remove(material.id());
         assert!(!scene_dependencies_available(
-            &scene, &materials, None, None, None
+            &scene,
+            &materials,
+            None,
+            None,
+            None,
+            default()
         ));
+    }
+
+    /// A scene that uses a fire or glow material must be observable, or its claims are kept after it
+    /// unloads and every scene sharing one of its textures is refused from then on.
+    #[test]
+    fn effect_palette_scenes_are_observed_with_their_images() {
+        let mut images = Assets::<Image>::default();
+        let source = images.add(Image::default());
+        let ramp = images.add(Image::default());
+        let palette_material = || EffectPaletteMaterial {
+            base: StandardMaterial {
+                base_color_texture: Some(source.clone()),
+                ..default()
+            },
+            extension: EffectPalette::new(ramp.clone(), true, false, 1.0, false),
+        };
+        let mut palettes = Assets::<EffectPaletteMaterial>::default();
+        let mut depths = Assets::<EffectPaletteDepthMaterial>::default();
+        let palette = palettes.add(palette_material());
+        let depth = depths.add(EffectPaletteDepthMaterial {
+            base: palette_material(),
+            extension: crate::nif_depth::NifDepthExtension {
+                state: crate::nif_depth::NifDepthState {
+                    depth_test: true,
+                    depth_write: false,
+                    decal: false,
+                    alpha_mask: false,
+                    cast_shadows: false,
+                    blend_factors: None,
+                    retail_blend_mode: None,
+                    uses_effect_emittance: false,
+                    first_stage: false,
+                },
+            },
+        });
+        let mut world = World::new();
+        world.spawn((Mesh3d(default()), MeshMaterial3d(palette.clone())));
+        world.spawn((
+            Mesh3d(default()),
+            MeshMaterial3d(depth.clone()),
+            EffectPaletteDepthSource(palette.clone()),
+        ));
+        let scene = WorldAsset::new(world);
+        let materials = Assets::<StandardMaterial>::default();
+        let effects = EffectPaletteStores {
+            palette: Some(&palettes),
+            palette_depth: Some(&depths),
+        };
+        for missing in [
+            EffectPaletteStores::default(),
+            EffectPaletteStores {
+                palette: None,
+                ..effects
+            },
+            EffectPaletteStores {
+                palette_depth: None,
+                ..effects
+            },
+        ] {
+            assert!(!scene_dependencies_available(
+                &scene, &materials, None, None, None, missing
+            ));
+        }
+        assert!(scene_dependencies_available(
+            &scene, &materials, None, None, None, effects
+        ));
+        let demand = scene_demand(key(), &scene, &materials, None, None, None, effects);
+        let mut expected = vec![palette.id().untyped(), depth.id().untyped()];
+        expected.sort_unstable();
+        assert_eq!(demand.materials, expected);
+        assert_eq!(demand.images.len(), 2);
+        assert!(demand.images.contains(&source.id()));
+        assert!(demand.images.contains(&ramp.id()));
     }
 
     #[test]
@@ -819,17 +982,24 @@ mod tests {
             &materials,
             Some(&Assets::<NifDepthMaterial>::default()),
             None,
-            None
+            None,
+            default()
         ));
         assert!(!scene_dependencies_available(
-            &scene, &materials, None, None, None
+            &scene,
+            &materials,
+            None,
+            None,
+            None,
+            default()
         ));
         assert!(scene_dependencies_available(
             &scene,
             &materials,
             Some(&depth_materials),
             None,
-            None
+            None,
+            default()
         ));
 
         let demand = scene_demand(
@@ -839,6 +1009,7 @@ mod tests {
             Some(&depth_materials),
             None,
             None,
+            default(),
         );
         assert_eq!(demand.meshes, vec![mesh.id()]);
         let mut expected_materials = vec![
@@ -894,24 +1065,39 @@ mod tests {
         let scene = WorldAsset::new(scene_world);
 
         assert!(!scene_dependencies_available(
-            &scene, &materials, None, None, None
+            &scene,
+            &materials,
+            None,
+            None,
+            None,
+            default()
         ));
         assert!(!scene_dependencies_available(
             &scene,
             &materials,
             None,
             Some(&Assets::<SkyrimSkinMaterial>::default()),
-            None
+            None,
+            default()
         ));
         assert!(scene_dependencies_available(
             &scene,
             &materials,
             None,
             Some(&skin_materials),
-            None
+            None,
+            default()
         ));
 
-        let demand = scene_demand(key(), &scene, &materials, None, Some(&skin_materials), None);
+        let demand = scene_demand(
+            key(),
+            &scene,
+            &materials,
+            None,
+            Some(&skin_materials),
+            None,
+            default(),
+        );
         let mut expected_materials = vec![base.id().untyped(), skin.id().untyped()];
         expected_materials.sort_unstable();
         assert_eq!(demand.materials, expected_materials);

@@ -628,6 +628,13 @@ fn render_screenshot(
     }
 }
 
+/// mudcrab: whether this frame captures a screenshot.
+pub(crate) fn screenshots_prepared(world: &World) -> bool {
+    world
+        .get_resource::<RenderScreenshotsPrepared>()
+        .is_some_and(|prepared| !prepared.is_empty())
+}
+
 pub(crate) fn collect_screenshots(world: &mut World) {
     #[cfg(feature = "trace")]
     let _span = bevy_log::info_span!("collect_screenshots").entered();

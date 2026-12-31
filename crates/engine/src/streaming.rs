@@ -58,7 +58,7 @@ use shared::terrain_mesh::TerrainCellMesh;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub(crate) mod admission;
 pub(crate) mod control;
@@ -74,6 +74,7 @@ pub mod lod_trees;
 mod merged_tests;
 pub(crate) mod near_terrain_blend;
 mod priority;
+mod quadrant_grid;
 pub(crate) mod requests;
 mod reservations;
 pub(crate) mod runtime;
@@ -265,28 +266,32 @@ impl Plugin for StreamingPlugin {
                         plan_cells,
                         despawn_cells,
                         lod::plan_lod_chunks,
-                        (collect_cells, large_references::update).chain(),
-                        lod::collect_lod_chunks,
+                        (collect_cells, exp_window::<1>, large_references::update).chain(),
+                        (exp_window::<2>, lod::collect_lod_chunks, exp_window::<3>).chain(),
                         requests::dispatch_scene_requests,
-                        arm_pending_models,
+                        (exp_window::<4>, arm_pending_models, exp_window::<5>).chain(),
                         (track_asset_readiness, large_references::set_deadlines).chain(),
                         (
+                            exp_window::<6>,
                             track_surface_readiness,
                             track_merged_surface_readiness,
                             lod::track_lod_readiness,
+                            exp_window::<7>,
                             lod::batch_ready_lod_chunks,
+                            exp_window::<8>,
                             lod::update_terrain_lod_visibility,
+                            exp_window::<9>,
                             near_terrain_blend::update_near_terrain_blend,
                         )
                             .chain(),
                         finish_streaming_commit_budget,
                         update_render_origin,
                         validate_streaming_lifecycle,
-                        runtime::observe_streaming_ownership,
+                        runtime::pace_streaming_ownership,
                     )
                         .chain()
                         .after(PlayerControlsSystems),
-                    finish_loading_phase.after(runtime::observe_streaming_ownership),
+                    finish_loading_phase.after(runtime::pace_streaming_ownership),
                 )
                     .in_set(StreamingSystems),
             )
@@ -338,6 +343,8 @@ pub struct StreamingWorld {
     /// still loading, in arrival order. They are replayed, ahead of new responses, once the merged
     /// path is ready or refused; every other cell is committed without waiting.
     held_responses: std::collections::VecDeque<crate::world::database::DatabaseResponse>,
+    /// Roots of unloaded cells whose last entities are still being removed.
+    unloading: Vec<Entity>,
 }
 
 impl StreamingWorld {
@@ -574,6 +581,10 @@ impl StreamingCommitBudget {
 pub(crate) struct LoadingPhase {
     initial_hold: bool,
     initial_ready_frames: u32,
+    /// When the world was first ready but distant terrain was still being merged.
+    merge_wait_started: Option<Instant>,
+    /// The initial distant terrain is merged, or the wait for it ran out.
+    merge_settled: bool,
     active: bool,
 }
 
@@ -582,6 +593,8 @@ impl LoadingPhase {
         Self {
             initial_hold: true,
             initial_ready_frames: 0,
+            merge_wait_started: None,
+            merge_settled: false,
             active: true,
         }
     }
@@ -617,6 +630,7 @@ fn begin_loading_phase(
 ) {
     if phase.initial_hold
         && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && phase.merge_settled
         && !walk_hold
             .as_deref()
             .is_some_and(crate::physics::WalkSpawnHold::is_active)
@@ -630,6 +644,9 @@ fn begin_loading_phase(
     phase.set_active(active, &config, upload.as_deref_mut());
 }
 
+/// The longest the loading phase waits for distant terrain to merge once the world is ready.
+const INITIAL_MERGE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[allow(clippy::too_many_arguments)]
 fn finish_loading_phase(
     config: Res<EngineConfig>,
@@ -640,6 +657,7 @@ fn finish_loading_phase(
     walk_hold: Option<Res<crate::physics::WalkSpawnHold>>,
     crossing: Option<Res<crate::door_crossing::DoorCrossing>>,
     camera: Query<&Transform, With<StreamingCamera>>,
+    lod: Option<Res<lod::LodStreaming>>,
     mut phase: ResMut<LoadingPhase>,
     mut upload: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
 ) {
@@ -672,7 +690,29 @@ fn finish_loading_phase(
         }
     }
     if phase.initial_hold
+        && !phase.merge_settled
         && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+    {
+        let merging = lod
+            .as_deref()
+            .is_some_and(lod::LodStreaming::terrain_merging)
+            || metrics.pending_lod_chunks != 0;
+        let waited = phase
+            .merge_wait_started
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if !merging || waited >= INITIAL_MERGE_WAIT {
+            info!(
+                waited_ms = waited.as_millis(),
+                timed_out = merging,
+                "initial distant terrain merge finished"
+            );
+            phase.merge_settled = true;
+        }
+    }
+    if phase.initial_hold
+        && phase.initial_ready_frames >= crate::pacing::READY_FRAMES_REQUIRED
+        && phase.merge_settled
         && !walk_hold
             .as_deref()
             .is_some_and(crate::physics::WalkSpawnHold::is_active)
@@ -692,6 +732,10 @@ pub struct StreamingMetrics {
     pub responses_received: u64,
     pub stale_responses: u64,
     pub failed_cells: u64,
+    /// Cells the planner wants but could not request this frame, such as when memory is reserved.
+    /// They are not loading yet, so nothing else counts them.
+    #[serde(skip)]
+    pub refused_cells: usize,
     pub unloaded_cells: u64,
     /// Cell roots despawned in the most recent frame, and the largest value that counter reached.
     pub despawns_this_frame: u64,
@@ -1194,6 +1238,10 @@ pub(crate) fn unload_all_cells_now(world: &mut World) -> usize {
         streaming.cells.drain().collect()
     };
     let mut entities = 0usize;
+    let left = std::mem::take(&mut world.resource_mut::<StreamingWorld>().unloading);
+    for root in left {
+        entities = entities.saturating_add(despawn_subtree(world, root));
+    }
     let mut unloaded = 0u64;
     for (key, status) in &cells {
         if let CellStatus::Resident { root } | CellStatus::Retiring { root } = status {
@@ -1304,6 +1352,20 @@ fn plan_cells(
             }
         }
     }
+    let refused = ordered
+        .iter()
+        .filter(|key| {
+            !streaming.cells.contains_key(key) && !streaming.outstanding_cells.contains_key(key)
+        })
+        .count();
+    if refused != 0 && metrics.refused_cells == 0 {
+        info!(
+            refused,
+            memory = ?runtime.as_ref().map(|runtime| runtime.reservation_summary()),
+            "wanted cells wait for the streaming budget"
+        );
+    }
+    metrics.refused_cells = refused;
     let mut revived = 0u64;
     streaming.cells.retain(|key, status| {
         if cell_in_active_space(*key, &space, config.worldspace_id)
@@ -1410,6 +1472,37 @@ fn despawn_cells(world: &mut World) {
             _ => None,
         })
         .collect();
+    // The cell whose turn came last may not be gone yet.
+    let step = std::env::var_os("MUDCRAB_EXP_WHOLE_UNLOAD")
+        .is_none()
+        .then_some(MAX_CELL_UNLOAD_TIME);
+    let left = std::mem::take(&mut world.resource_mut::<StreamingWorld>().unloading);
+    if !left.is_empty() {
+        let started = Instant::now();
+        let mut entities = 0usize;
+        let mut waiting = Vec::new();
+        for root in left {
+            let spent = started.elapsed();
+            let step = step.map(|step| step.saturating_sub(spent));
+            let (removed, done) = despawn_subtree_within(world, root, step);
+            entities = entities.saturating_add(removed);
+            if !done {
+                waiting.push(root);
+            }
+        }
+        let busy = !waiting.is_empty();
+        world.resource_mut::<StreamingWorld>().unloading = waiting;
+        {
+            let mut metrics = world.resource_mut::<StreamingMetrics>();
+            metrics.despawned_entities = metrics.despawned_entities.saturating_add(entities as u64);
+        }
+        let mut profiler = world.resource_mut::<ProfilingState>();
+        profiler.record_elapsed("streaming/cell_despawn", started);
+        profiler.increment("streaming/despawned_entities", entities as u64);
+        if busy && retiring.len() <= backlog_bound {
+            retiring.clear();
+        }
+    }
     if retiring.is_empty() {
         world.resource_mut::<StreamingMetrics>().despawns_this_frame = 0;
         world
@@ -1430,8 +1523,20 @@ fn despawn_cells(world: &mut World) {
     };
     let started = Instant::now();
     let mut entities = 0usize;
+    let step = step.filter(|_| !overflow && config_paces_unloads(world));
     for (_, root) in retiring.iter().take(budget) {
-        entities = entities.saturating_add(despawn_subtree(world, *root));
+        let spent = started.elapsed();
+        let step = step.map(|step| step.saturating_sub(spent));
+        let (removed, done) = despawn_subtree_within(world, *root, step);
+        entities = entities.saturating_add(removed);
+        if !done {
+            // It is no longer a streamed cell, but keeps its grid so that it still follows the
+            // render origin.
+            if let Ok(mut root) = world.get_entity_mut(*root) {
+                root.remove::<StreamedCellRoot>();
+            }
+            world.resource_mut::<StreamingWorld>().unloading.push(*root);
+        }
     }
     {
         let mut streaming = world.resource_mut::<StreamingWorld>();
@@ -1480,6 +1585,38 @@ fn despawn_cells(world: &mut World) {
             "retire backlog exceeded its bound; unloading every retiring cell at once"
         );
     }
+}
+
+/// How much of a frame may go to unloading one cell.
+const MAX_CELL_UNLOAD_TIME: Duration = Duration::from_micros(500);
+
+fn config_paces_unloads(world: &World) -> bool {
+    world.resource::<EngineConfig>().max_cell_unloads_per_frame != 0
+}
+
+/// [`despawn_subtree`], but stops between children once `limit` has passed. Returns the number of
+/// entities removed and whether the root is gone.
+fn despawn_subtree_within(
+    world: &mut World,
+    root: Entity,
+    limit: Option<Duration>,
+) -> (usize, bool) {
+    let Some(limit) = limit else {
+        return (despawn_subtree(world, root), true);
+    };
+    let started = Instant::now();
+    let mut entities = 0usize;
+    // At least one child goes each time, so that every call makes progress.
+    while let Some(child) = world
+        .get::<Children>(root)
+        .and_then(|children| children.last().copied())
+    {
+        entities += despawn_subtree(world, child);
+        if started.elapsed() >= limit && world.get::<Children>(root).is_some() {
+            return (entities, false);
+        }
+    }
+    (entities + despawn_subtree(world, root), true)
 }
 
 /// Despawns a cell root and everything under it, returning the number of entities that removes.
@@ -1854,6 +1991,26 @@ fn collect_cells(
             Some(commit_micros as f64 / 1000.0),
         );
     }
+}
+
+/// Research only: where in the commit window the frame is.
+fn exp_window<const N: usize>(
+    budget: Res<StreamingCommitBudget>,
+    mut profiler: ResMut<ProfilingState>,
+) {
+    const NAMES: [&str; 10] = [
+        "exp/w0",
+        "exp/w1_cells",
+        "exp/w2_large",
+        "exp/w3_lodcollect",
+        "exp/w4_admit",
+        "exp/w5_arm",
+        "exp/w6_assets",
+        "exp/w7_ready",
+        "exp/w8_batch",
+        "exp/w9_vis",
+    ];
+    profiler.record_elapsed(NAMES[N], budget.frame_started);
 }
 
 fn finish_streaming_commit_budget(

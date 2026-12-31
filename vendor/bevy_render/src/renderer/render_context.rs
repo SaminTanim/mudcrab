@@ -18,10 +18,27 @@ use bevy_log::info_span;
 use core::marker::PhantomData;
 use wgpu::CommandBuffer;
 
+/// Local experiment: one ordered list, so that encoders can be finished together at submit time.
+enum Pending {
+    Buffer(CommandBuffer),
+    Encoder(CommandEncoder),
+    Finishing(bevy_tasks::Task<CommandBuffer>),
+}
+
 #[derive(Default)]
 struct PendingCommandBuffersInner {
-    buffers: Vec<CommandBuffer>,
-    encoders: Vec<CommandEncoder>,
+    items: Vec<Pending>,
+    deferring: bool,
+}
+
+fn parallel_finish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MUDCRAB_EXP_PARALLEL_FINISH").is_some())
+}
+
+fn early_finish() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MUDCRAB_EXP_EARLY_FINISH").is_some())
 }
 
 /// A resource that holds command buffers and encoders that are pending submission to the render queue.
@@ -36,27 +53,72 @@ impl Default for PendingCommandBuffers {
 
 impl PendingCommandBuffers {
     pub fn push(&mut self, buffers: impl IntoIterator<Item = CommandBuffer>) {
-        self.0.buffers.extend(buffers);
+        self.0.items.extend(buffers.into_iter().map(Pending::Buffer));
     }
 
     pub fn push_encoder(&mut self, encoder: CommandEncoder) {
-        self.0.encoders.push(encoder);
+        self.0.items.push(if early_finish() {
+            Pending::Finishing(
+                bevy_tasks::ComputeTaskPool::get().spawn(async move { encoder.finish() }),
+            )
+        } else {
+            Pending::Encoder(encoder)
+        });
     }
 
+    /// Takes the finished buffers to submit. While the end of the frame is deferred this gives
+    /// nothing and keeps the encoders for [`Self::take_deferred`].
     pub fn take(&mut self) -> Vec<CommandBuffer> {
-        let encoders: Vec<_> = self.0.encoders.drain(..).collect();
-        for encoder in encoders {
-            self.0.buffers.push(encoder.finish());
+        if self.0.deferring {
+            return Vec::new();
         }
-        core::mem::take(&mut self.0.buffers)
+        self.take_now()
+    }
+
+    pub(crate) fn set_deferring(&mut self, deferring: bool) {
+        self.0.deferring = deferring;
+    }
+
+    /// Everything still pending, as a step that finishes it on whichever thread runs it.
+    pub(crate) fn take_deferred(&mut self) -> Box<dyn FnOnce() -> Vec<CommandBuffer> + Send> {
+        let mut rest = Self::default();
+        core::mem::swap(&mut rest.0.items, &mut self.0.items);
+        self.0.deferring = false;
+        Box::new(move || rest.take_now())
+    }
+
+    fn take_now(&mut self) -> Vec<CommandBuffer> {
+        let items = core::mem::take(&mut self.0.items);
+        if !parallel_finish() {
+            return items
+                .into_iter()
+                .map(|item| match item {
+                    Pending::Buffer(buffer) => buffer,
+                    Pending::Encoder(encoder) => encoder.finish(),
+                    Pending::Finishing(task) => bevy_tasks::block_on(task),
+                })
+                .collect();
+        }
+        // The scope returns results in spawn order, which is submission order.
+        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+            for item in items {
+                scope.spawn(async move {
+                    match item {
+                        Pending::Buffer(buffer) => buffer,
+                        Pending::Encoder(encoder) => encoder.finish(),
+                        Pending::Finishing(task) => task.await,
+                    }
+                });
+            }
+        })
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.buffers.is_empty() && self.0.encoders.is_empty()
+        self.0.items.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.buffers.len() + self.0.encoders.len()
+        self.0.items.len()
     }
 }
 
@@ -112,13 +174,19 @@ impl SystemBuffer for RenderContextState {
         let inner = &mut *self.0;
 
         // flush to ensure correct submission order
-        if let Some(encoder) = inner.command_encoder.take() {
-            inner.command_buffers.push(encoder.finish());
+        if !parallel_finish() {
+            if let Some(encoder) = inner.command_encoder.take() {
+                inner.command_buffers.push(encoder.finish());
+            }
         }
+        let encoder = inner.command_encoder.take();
 
-        if !inner.command_buffers.is_empty() {
+        if !inner.command_buffers.is_empty() || encoder.is_some() {
             let mut pending = world.resource_mut::<PendingCommandBuffers>();
             pending.push(core::mem::take(&mut inner.command_buffers));
+            if let Some(encoder) = encoder {
+                pending.push_encoder(encoder);
+            }
         }
 
         inner.render_device = None;
@@ -193,7 +261,7 @@ pub struct FlushCommands<'w> {
 impl<'w> FlushCommands<'w> {
     /// Flushes all pending command buffers to the render queue.
     pub fn flush(&mut self) {
-        let buffers = self.pending.take();
+        let buffers = self.pending.take_now();
         if !buffers.is_empty() {
             self.queue.submit(buffers);
         }

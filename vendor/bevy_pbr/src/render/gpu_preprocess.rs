@@ -28,7 +28,7 @@ use bevy_ecs::{
     query::{Has, Or, With, Without},
     resource::Resource,
     schedule::{common_conditions::any_match_filter, IntoScheduleConfigs as _},
-    system::{Commands, Query, Res, ResMut},
+    system::{Commands, Local, Query, Res, ResMut},
     world::{FromWorld, World},
 };
 use bevy_log::warn_once;
@@ -51,7 +51,7 @@ use bevy_render::{
     render_resource::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-        BindingResource, Buffer, BufferBinding, BufferVec, CachedComputePipelineId,
+        BindingResource, Buffer, BufferBinding, BufferId, BufferVec, CachedComputePipelineId,
         ComputePassDescriptor, ComputePipelineDescriptor, DynamicBindGroupLayoutEntries,
         PartialBufferVec, PipelineCache, RawBufferVec, ShaderStages, ShaderType,
         SparseBufferUpdateBindGroups, SparseBufferUpdateJobs, SparseBufferUpdatePipelines,
@@ -1810,6 +1810,7 @@ pub fn prepare_preprocess_bind_groups(
     previous_view_uniforms: Res<PreviousViewUniforms>,
     pipelines: Res<PreprocessPipelines>,
     mut bin_unpacking_bind_groups: ResMut<BinUnpackingBindGroups>,
+    mut unpacking_cache: Local<UnpackingCache>,
 ) {
     // mudcrab: bevyengine/bevy#26095, see vendor/BEVY_PATCHES.md.
     // Clear out old bind groups, since they may refer to stale metadata.
@@ -1945,8 +1946,12 @@ pub fn prepare_preprocess_bind_groups(
 
     // Create the bind groups we'll need for each dispatch of the bin unpacking
     // (`unpack_bins`) shader.
+    for (_, age) in unpacking_cache.values_mut() {
+        *age += 1;
+    }
     for (_, view) in &views {
         create_bin_unpacking_bind_groups(
+            &mut unpacking_cache,
             &mut bin_unpacking_bind_groups,
             &render_device,
             &pipeline_cache,
@@ -1957,7 +1962,13 @@ pub fn prepare_preprocess_bind_groups(
             &view.retained_view_entity,
         );
     }
+    // Buffers alternate between two allocations, so keep a group for one unused frame.
+    unpacking_cache.retain(|_, (_, age)| *age < 2);
 }
+
+/// Local experiment, after bevyengine/bevy#26418: bin unpacking bind groups by the buffers they
+/// bind and the metadata offset, with the number of frames since the last use.
+type UnpackingCache = HashMap<([BufferId; 4], u32), (BindGroup, u8)>;
 
 /// A temporary structure that stores all the information needed to construct
 /// bind groups for the mesh preprocessing shader.
@@ -2804,6 +2815,7 @@ fn create_build_indirect_parameters_bind_groups(
 /// Creates all bind groups needed to run the `unpack_bins` shader for all the
 /// phases for a single view.
 fn create_bin_unpacking_bind_groups(
+    cache: &mut UnpackingCache,
     bin_unpacking_bind_groups: &mut BinUnpackingBindGroups,
     render_device: &RenderDevice,
     pipeline_cache: &PipelineCache,
@@ -2864,6 +2876,7 @@ fn create_bin_unpacking_bind_groups(
                         .iter()
                         .map(|job| {
                             create_bin_unpacking_bind_group(
+                                cache,
                                 render_device,
                                 preprocess_pipelines,
                                 pipeline_cache,
@@ -2882,6 +2895,7 @@ fn create_bin_unpacking_bind_groups(
                         .iter()
                         .map(|job| {
                             create_bin_unpacking_bind_group(
+                                cache,
                                 render_device,
                                 preprocess_pipelines,
                                 pipeline_cache,
@@ -2902,6 +2916,7 @@ fn create_bin_unpacking_bind_groups(
 /// Creates a bind group for the bin unpacking shader for a single (view, phase,
 /// mesh indexed-ness) combination.
 fn create_bin_unpacking_bind_group(
+    cache: &mut UnpackingCache,
     render_device: &RenderDevice,
     preprocess_pipelines: &PreprocessPipelines,
     pipeline_cache: &PipelineCache,
@@ -2910,6 +2925,25 @@ fn create_bin_unpacking_bind_group(
     work_item_buffer: &Buffer,
     indexed: bool,
 ) -> ViewPhaseBinUnpackingBindGroup {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let cached = *CACHED.get_or_init(|| std::env::var_os("MUDCRAB_EXP_BIND_CACHE").is_some());
+    let key = (
+        [
+            bin_unpacking_metadata_buffer.id(),
+            job.render_binned_mesh_instance_buffer.id(),
+            work_item_buffer.id(),
+            job.bin_index_to_indirect_parameters_offset_buffer.id(),
+        ],
+        job.bin_unpacking_metadata_index.uniform_offset(),
+    );
+    if cached && let Some((bind_group, age)) = cache.get_mut(&key) {
+        *age = 0;
+        return ViewPhaseBinUnpackingBindGroup {
+            metadata_index: job.bin_unpacking_metadata_index,
+            bind_group: bind_group.clone(),
+            mesh_instance_count: job.mesh_instance_count,
+        };
+    }
     let bind_group = render_device.create_bind_group(
         if indexed {
             "bin unpacking indexed bind group"
@@ -2942,6 +2976,9 @@ fn create_bin_unpacking_bind_group(
                 .as_entire_binding(),
         )),
     );
+    if cached {
+        cache.insert(key, (bind_group.clone(), 0));
+    }
     ViewPhaseBinUnpackingBindGroup {
         metadata_index: job.bin_unpacking_metadata_index,
         bind_group,

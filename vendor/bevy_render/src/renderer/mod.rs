@@ -1,9 +1,11 @@
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
+pub(crate) mod frame_tail;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
 
+pub use frame_tail::FrameTail;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
@@ -73,9 +75,24 @@ pub fn render_system(
     #[cfg(feature = "trace")]
     let _span = info_span!("main_render_schedule").entered();
 
+    // mudcrab: a frame that copies something back to the CPU keeps Bevy's order.
+    let defer = frame_tail::enabled()
+        && !crate::view::screenshot::screenshots_prepared(world)
+        && !crate::gpu_readback::readbacks_requested(world);
+    if defer {
+        world.init_resource::<FrameTail>();
+    }
+    if let Some(mut tail) = world.get_resource_mut::<FrameTail>() {
+        tail.join();
+        tail.deferring = defer;
+    }
+    world
+        .resource_mut::<PendingCommandBuffers>()
+        .set_deferring(defer);
+
     world.run_schedule(RenderGraph);
 
-    {
+    if !defer {
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 
@@ -92,6 +109,7 @@ pub fn render_system(
         #[cfg(feature = "trace")]
         let _span = info_span!("present_frames").entered();
 
+        let mut deferred_present = Vec::new();
         world.resource_scope(|world, mut windows: Mut<ExtractedWindows>| {
             let views = state.get(world).unwrap();
             for window in windows.values_mut() {
@@ -103,11 +121,25 @@ pub fn render_system(
                 });
 
                 if view_needs_present || window.needs_initial_present {
-                    window.present();
+                    if defer {
+                        deferred_present.extend(window.take_swapchain_texture());
+                    } else {
+                        window.present();
+                    }
                     window.needs_initial_present = false;
                 }
             }
         });
+
+        if defer {
+            let buffers = world
+                .resource_mut::<PendingCommandBuffers>()
+                .take_deferred();
+            let queue = world.resource::<RenderQueue>().clone();
+            world
+                .resource_mut::<FrameTail>()
+                .start(queue, buffers, deferred_present);
+        }
 
         #[cfg(feature = "tracing-tracy")]
         bevy_log::event!(

@@ -115,11 +115,23 @@ impl DiagnosticsRecorder {
         device: &RenderDevice,
         callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static,
     ) {
+        if let Some(map) = self.finish_frame_unmapped(device, callback) {
+            map();
+        }
+    }
+
+    /// mudcrab: [`Self::finish_frame`], but the caller runs the returned mapping request after the
+    /// frame's commands are submitted.
+    pub(crate) fn finish_frame_unmapped(
+        &mut self,
+        device: &RenderDevice,
+        callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         #[cfg(feature = "tracing-tracy")]
         let tracy_gpu_context = self.0.tracy_gpu_context.clone();
 
         let internal = &mut self.0;
-        internal
+        let map = internal
             .current_frame
             .get_mut()
             .expect("lock poisoned")
@@ -141,6 +153,7 @@ impl DiagnosticsRecorder {
             new_frame,
         );
         internal.submitted_frames.push(old_frame);
+        map
     }
 }
 
@@ -516,7 +529,10 @@ impl FrameData {
         )
     }
 
-    fn finish(&mut self, callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static) {
+    fn finish(
+        &mut self,
+        callback: impl FnOnce(RenderDiagnostics) + Send + Sync + 'static,
+    ) -> Option<Box<dyn FnOnce() + Send>> {
         let Some(read_buffer) = &self.read_buffer else {
             // we still have cpu timings, so let's use them
 
@@ -549,20 +565,23 @@ impl FrameData {
             }
 
             callback(RenderDiagnostics(diagnostics));
-            return;
+            return None;
         };
 
         self.callback = Some(Box::new(callback));
 
         let is_mapped = self.is_mapped.clone();
-        read_buffer.slice(..).map_async(MapMode::Read, move |res| {
-            if let Err(e) = res {
-                bevy_log::warn!("Failed to download render statistics buffer: {e}");
-                return;
-            }
+        let read_buffer = read_buffer.clone();
+        Some(Box::new(move || {
+            read_buffer.slice(..).map_async(MapMode::Read, move |res| {
+                if let Err(e) = res {
+                    bevy_log::warn!("Failed to download render statistics buffer: {e}");
+                    return;
+                }
 
-            is_mapped.store(true, Ordering::Release);
-        });
+                is_mapped.store(true, Ordering::Release);
+            });
+        }))
     }
 
     // returns true if the frame is considered finished, false otherwise

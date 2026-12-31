@@ -97,7 +97,7 @@ impl Plugin for AcceptanceMetricsPlugin {
         app.init_resource::<BenchmarkSamples>()
             .init_resource::<AcceptanceCapture>()
             .add_plugins((
-                EntityCountDiagnosticsPlugin::default(),
+                EntityCountPlugin,
                 SystemInformationDiagnosticsPlugin,
                 RenderTimingPlugin,
             ))
@@ -2498,4 +2498,30 @@ mod tests {
             Some(0.0)
         );
     }
+}
+
+/// Bevy's entity count diagnostic, counted from the archetypes. Bevy's own system scans every entity
+/// slot each frame, which costs half a millisecond with a loaded world.
+struct EntityCountPlugin;
+
+impl Plugin for EntityCountPlugin {
+    fn build(&self, app: &mut App) {
+        use bevy::diagnostic::RegisterDiagnostic;
+        app.register_diagnostic(bevy::diagnostic::Diagnostic::new(
+            EntityCountDiagnosticsPlugin::ENTITY_COUNT,
+        ))
+        .add_systems(Update, measure_entity_count);
+    }
+}
+
+fn measure_entity_count(
+    mut diagnostics: bevy::diagnostic::Diagnostics,
+    archetypes: &bevy::ecs::archetype::Archetypes,
+) {
+    diagnostics.add_measurement(&EntityCountDiagnosticsPlugin::ENTITY_COUNT, || {
+        archetypes
+            .iter()
+            .map(|archetype| archetype.len() as usize)
+            .sum::<usize>() as f64
+    });
 }

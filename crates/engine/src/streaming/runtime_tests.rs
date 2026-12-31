@@ -3,7 +3,9 @@ use crate::{
     nif_depth::{NifDepthExtension, NifDepthState},
     skin_material::SkyrimSkinExtension,
     streaming::{
-        RenderOrigin, StaticCollisionCache, admission::SceneDemand, control::ControllerReasons,
+        RenderOrigin, StaticCollisionCache,
+        admission::{SceneDemand, SceneKeyParts},
+        control::ControllerReasons,
     },
     streaming_preparation::StreamingPreparationPlugin,
     world::{
@@ -52,11 +54,11 @@ fn fixture(enabled: bool) -> (App, tempfile::TempDir) {
 }
 
 fn scene_key(path: &str) -> SceneKey {
-    SceneKey {
+    SceneKey::from(SceneKeyParts {
         canonical_path: path.into(),
         build_identity: Some("test-pack".into()),
         content_identity: None,
-    }
+    })
 }
 
 fn request(path: &str, handle: Option<Handle<WorldAsset>>) -> SceneRequest {
@@ -887,6 +889,64 @@ fn orphaned_skin_depth_material_releases_budget_after_cpu_disposal() {
             .resource_mut::<StreamingRuntime>()
             .reserve_scene(&scene_key("meshes/b.glb"))
     );
+}
+
+/// A texture that outlives its last claim because something else draws it must not lock out the next
+/// scene that needs it: that scene gets the same image, and there is nothing to wait for.
+#[test]
+fn an_orphaned_texture_in_use_elsewhere_can_be_claimed_again() {
+    for kept_elsewhere in [true, false] {
+        let (mut app, _directory) = catalog_dependency_fixture();
+        let (_, scene) = register_catalog_scene(&mut app, "meshes/b.glb");
+        let image: Handle<Image> = app
+            .world()
+            .resource::<AssetServer>()
+            .get_handle("textures/shared.ktx2")
+            .unwrap();
+        let image_id = image.id();
+        observe_at(&mut app, 1);
+        let bridge = app.world().resource::<StreamingPreparationBridge>().clone();
+        bridge.publish_fixture(2, watched_demands(&app), true);
+        observe_at(&mut app, 2);
+        let texture = app
+            .world()
+            .resource::<StreamingRuntime>()
+            .resource_key("textures/shared.ktx2", None);
+
+        app.world_mut()
+            .resource_mut::<SceneAdmission>()
+            .reconcile_demands([]);
+        drop(scene);
+        let _kept = kept_elsewhere.then_some(image);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert_eq!(
+            app.world().resource::<Assets<Image>>().contains(image_id),
+            kept_elsewhere
+        );
+        observe_at(&mut app, 3);
+        assert!(
+            app.world()
+                .resource::<StreamingRuntime>()
+                .retiring(&texture),
+            "a fresh orphan may still be on its way out"
+        );
+        // The render world still holds the image in both cases.
+        bridge.publish_fixture(6, watched_demands(&app), true);
+        observe_at(&mut app, 6);
+        let mut runtime = app.world_mut().resource_mut::<StreamingRuntime>();
+        assert_eq!(runtime.retiring(&texture), !kept_elsewhere);
+        assert_eq!(
+            runtime.reserve_scene(&scene_key("meshes/a.glb")),
+            kept_elsewhere
+        );
+        if kept_elsewhere {
+            assert!(runtime.watches[&texture].orphaned_frame.is_none());
+            assert!(runtime.watches[&texture].demand.images.is_empty());
+            assert!(!runtime.shared_orphans.contains(&texture));
+        }
+    }
 }
 
 #[test]
@@ -2694,4 +2754,31 @@ fn a_failed_cell_load_is_land_free_only_without_a_cell_record() {
         assert!(streaming.is_failed(key));
         assert_eq!(streaming.has_no_unloaded_land(key), no_cell_record);
     }
+}
+
+#[test]
+fn terrain_batch_claim_lasts_while_the_chunk_is_batching_and_is_then_reclaimed() {
+    use super::super::lod::terrain_batching::PendingLodTerrainBatching;
+    let (mut app, _directory, _requests, _responses) = cell_pipeline_fixture(1);
+    let chunk = app
+        .world_mut()
+        .spawn(PendingLodTerrainBatching {
+            source: Handle::default(),
+            patches: Vec::new(),
+        })
+        .id();
+    assert!(
+        app.world_mut()
+            .resource_mut::<StreamingRuntime>()
+            .reserve_terrain_batch(chunk, 100, 50)
+    );
+    observe_at(&mut app, 1);
+    let held = app.world().resource::<StreamingRuntime>().ledger.totals();
+    assert_eq!((held.resident_bytes, held.transient_bytes), (100, 50));
+    app.world_mut().despawn(chunk);
+    for frame in 2..8 {
+        observe_at(&mut app, frame);
+    }
+    let released = app.world().resource::<StreamingRuntime>().ledger.totals();
+    assert_eq!((released.resident_bytes, released.transient_bytes), (0, 0));
 }

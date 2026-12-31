@@ -928,7 +928,8 @@ impl Default for EngineConfig {
             // Use the menu maximum for cell commits and retain the commit time guard.
             max_cell_commits_per_frame: 64,
             max_commit_micros_per_frame: 16_670,
-            max_cell_unloads_per_frame: 0,
+            // A crossing retires a whole row of cells, and removing them together stalls the frame.
+            max_cell_unloads_per_frame: 1,
             max_model_spawns_per_frame: 0,
             prioritize_streaming: true,
             max_scene_loads: 0,
@@ -3250,7 +3251,7 @@ mod tests {
         let config = EngineConfig::default();
         assert_eq!(config.max_cell_commits_per_frame, 64);
         assert_eq!(config.max_commit_micros_per_frame, 16_670);
-        assert_eq!(config.max_cell_unloads_per_frame, 0);
+        assert_eq!(config.max_cell_unloads_per_frame, 1);
         assert_eq!(config.max_model_spawns_per_frame, 0);
         assert_eq!(config.max_upload_mib_per_frame, 0);
         assert!(config.adaptive_streaming);

@@ -456,10 +456,15 @@ impl Plugin for VercidiumRendererPlugin {
         ))
         .init_resource::<RendererMetrics>()
         .add_systems(Startup, (setup_water_reflection, extend_shader_clock))
+        // After visibility has run, which indexes every cascade it was given.
+        .add_systems(Last, trim_reflection_view)
         .add_systems(PostUpdate, animate_water_materials)
         .add_systems(
             Update,
-            (update_water_reflection_camera, sync_renderer_metrics)
+            (
+                (update_water_reflection_camera, warm_water_reflection).chain(),
+                sync_renderer_metrics,
+            )
                 .after(crate::settings_ui::SettingsUiSet),
         );
 
@@ -1505,6 +1510,22 @@ impl WaterExtension {
 
     /// Whether the water already holds exactly this sky (the sync system writes only on a change).
     pub(crate) fn sky_matches(&self, sky: &crate::sky::SkyUniform) -> bool {
+        // Local experiment: ignore steps too small to see. The clock moves the colours every frame.
+        if std::env::var_os("MUDCRAB_EXP_WATER_SKY_STEP").is_some() {
+            const STEP: f32 = 1.0 / 512.0;
+            return self.settings.depth_params.w == 1.0
+                && self.settings.sky_elevations == sky.elevations
+                && self
+                    .settings
+                    .sky_colours
+                    .iter()
+                    .zip(&sky.colours)
+                    .all(|(held, wanted)| held.abs_diff_eq(*wanted, STEP))
+                && self
+                    .settings
+                    .sky_brightness
+                    .abs_diff_eq(sky.brightness, STEP);
+        }
         self.settings.depth_params.w == 1.0
             && self.settings.sky_elevations == sky.elevations
             && self.settings.sky_colours == sky.colours
@@ -1785,6 +1806,30 @@ fn animate_water_materials(
     profiler.record_elapsed("render/water_animation", started);
 }
 
+/// Local experiment: cheaper water reflection view.
+fn trim_reflection_view(
+    mut commands: Commands,
+    reflection: Query<(Entity, Has<OcclusionCulling>), With<WaterReflectionCamera>>,
+    mut lights: Query<&mut bevy::light::cascade::Cascades>,
+) {
+    for (view, occlusion) in &reflection {
+        if std::env::var_os("MUDCRAB_EXP_REFL_NOSHADOW").is_some() {
+            // A view with an empty cascade list gets no shadow maps. The entry has to stay: the
+            // renderer unwraps it.
+            for mut light in &mut lights {
+                if let Some(cascades) = light.cascades.get_mut(&view) {
+                    cascades.clear();
+                }
+            }
+        }
+        if occlusion && std::env::var_os("MUDCRAB_EXP_REFL_NOPREPASS").is_some() {
+            commands
+                .entity(view)
+                .remove::<(OcclusionCulling, DepthPrepass)>();
+        }
+    }
+}
+
 #[derive(Resource, Clone)]
 pub struct WaterReflectionTexture(pub Handle<Image>);
 
@@ -1940,6 +1985,26 @@ fn update_water_reflection_camera(
         camera.is_active = active;
     }
     profiler.record_elapsed("render/water_reflection_camera", started);
+}
+
+/// Draws the reflection view for the first few frames. Bevy waits for a view's output pipeline to
+/// compile the first time the view is drawn, which otherwise stops the game when water first
+/// comes into view.
+fn warm_water_reflection(
+    mut frames: Local<u8>,
+    mut reflection_camera: Query<&mut Camera, With<WaterReflectionCamera>>,
+    settings: Option<Res<crate::settings::RenderingSettings>>,
+) {
+    if *frames >= 5 || settings.is_some_and(|settings| !settings.water_reflections) {
+        return;
+    }
+    let Ok(mut camera) = reflection_camera.single_mut() else {
+        return;
+    };
+    *frames += 1;
+    if !camera.is_active {
+        camera.is_active = true;
+    }
 }
 
 /// Whether a water plane's bounds reach the main camera's view, its bounds grown by

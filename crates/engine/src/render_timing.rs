@@ -165,6 +165,7 @@ struct State {
     main_started: Option<Instant>,
     render_started: Option<Instant>,
     render_mark: Option<Instant>,
+    exp_laps: Vec<(&'static str, f64)>,
     acquire_started: Option<Instant>,
     last_extract: Option<Duration>,
     /// Pipeline counts for the render frame in progress, set just before it ends.
@@ -424,6 +425,9 @@ impl RenderTimings {
         let mut state = self.state();
         if let Some(mark) = state.render_mark.replace(now) {
             self.record(&mut state, name, now - mark);
+            state
+                .exp_laps
+                .push((name, (now - mark).as_secs_f64() * 1000.0));
         }
     }
 
@@ -441,6 +445,18 @@ impl RenderTimings {
                 sides.render_ms = Some(elapsed.as_secs_f64() * 1000.0);
             });
             self.record(&mut state, RENDER_THREAD, started.elapsed());
+            let laps = std::mem::take(&mut state.exp_laps);
+            if self.0.recording.load(Ordering::Relaxed) && elapsed.as_secs_f64() > 0.010 {
+                let text: Vec<String> = laps
+                    .iter()
+                    .map(|(n, ms)| format!("{}={ms:.1}", n.trim_start_matches("render/")))
+                    .collect();
+                bevy::log::info!(
+                    "EXP slow render cycle={render_cycle:?} total={:.1} {} pipes={pipelines:?}",
+                    elapsed.as_secs_f64() * 1000.0,
+                    text.join(" ")
+                );
+            }
             if self.0.recording.load(Ordering::Relaxed)
                 && let Some(pipelines) = pipelines
             {

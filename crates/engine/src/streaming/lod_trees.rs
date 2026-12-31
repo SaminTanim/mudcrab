@@ -84,6 +84,8 @@ struct ResidentTreeChunk {
     mesh: Handle<Mesh>,
     form_vertices: HashMap<u32, Vec<usize>>,
     applied_fade: HashMap<u32, f32>,
+    /// Whether every billboard shows the fade its full tree asks for, until a full tree changes.
+    fades_current: bool,
 }
 
 /// Streaming state for retail DistantTree LOD billboards.
@@ -844,6 +846,7 @@ pub(super) fn update_lod_trees(
                             mesh: mesh_handle,
                             form_vertices,
                             applied_fade,
+                            fades_current: false,
                         },
                     );
                     budget.commits += 1;
@@ -981,12 +984,15 @@ pub(super) fn update_tree_lod_fade(
     mut removed_ready: RemovedComponents<DrawableReplacementReady>,
     mut removed_forms: RemovedComponents<FormId>,
 ) {
+    let mut changed = false;
     for (entity, disabled) in &added_disabled {
+        changed = true;
         trees.disabled_forms.extend(disabled.0.iter().copied());
         trees.cell_disabled.insert(entity, disabled.0.clone());
     }
     for entity in removed_cells.read() {
         if let Some(forms) = trees.cell_disabled.remove(&entity) {
+            changed = true;
             for form_id in forms {
                 let still_disabled = trees
                     .cell_disabled
@@ -1025,12 +1031,17 @@ pub(super) fn update_tree_lod_fade(
 
     // The fade belongs to the full tree, so it advances whether or not its chunk is resident.
     let dt = time.delta_secs();
+    changed |= need_refresh || !full_tree_fade.is_empty();
     full_tree_fade.retain(|_, t| {
         *t = tree_fade_in_step(*t, dt);
         *t < 1.0
     });
 
     for chunk in resident.values_mut() {
+        if chunk.fades_current && !changed {
+            continue;
+        }
+        chunk.fades_current = false;
         let mut dirty: Vec<(u32, f32)> = Vec::new();
         for &form_id in chunk.form_vertices.keys() {
             let wanted =
@@ -1041,6 +1052,7 @@ pub(super) fn update_tree_lod_fade(
             }
         }
         if dirty.is_empty() {
+            chunk.fades_current = true;
             continue;
         }
         let Some(mut mesh) = meshes.get_mut(&chunk.mesh) else {
@@ -1175,6 +1187,7 @@ mod tests {
                 mesh: mesh.clone(),
                 form_vertices,
                 applied_fade: HashMap::new(),
+                fades_current: false,
             },
         );
         mesh
@@ -1305,6 +1318,7 @@ mod tests {
                 mesh: mesh_handle.clone(),
                 form_vertices,
                 applied_fade: applied,
+                fades_current: false,
             },
         );
         app.update();

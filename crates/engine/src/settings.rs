@@ -3940,9 +3940,9 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
         for (version, old, expected) in [
-            (1, [1, 32, 16, 2], [64, 0, 0, 0]),
+            (1, [1, 32, 16, 2], [64, 0, 0, 1]),
             (1, [1, 12, 16, 4], [64, 12, 0, 4]),
-            (1, [8, 32, 10, 2], [8, 0, 10, 0]),
+            (1, [8, 32, 10, 2], [8, 0, 10, 1]),
             (2, [1, 32, 16, 2], [1, 32, 16, 2]),
         ] {
             let [cell_commits, model_spawns, upload_mib, cell_unloads] = old;

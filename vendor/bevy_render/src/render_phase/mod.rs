@@ -233,6 +233,9 @@ pub struct RenderMultidrawableBatchSetGpuBuffers {
     /// A mapping from each `RenderBinnedMeshInstanceIndex` to the offset of its
     /// indirect draw parameters.
     pub bin_index_to_indirect_parameters_offset_buffer: RawBufferVec<u32>,
+    /// mudcrab: whether each buffer differs from what was last written to the GPU.
+    pub(crate) mesh_instances_dirty: bool,
+    pub(crate) indirect_parameters_offsets_dirty: bool,
 }
 
 /// Information about each binned mesh instance that the
@@ -270,6 +273,8 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         RenderMultidrawableBatchSetGpuBuffers {
             render_binned_mesh_instance_buffer: render_bin_entry_buffer,
             bin_index_to_indirect_parameters_offset_buffer,
+            mesh_instances_dirty: true,
+            indirect_parameters_offsets_dirty: true,
         }
     }
 
@@ -300,6 +305,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
                             .push(GpuRenderBinnedMeshInstance::default())
                             as u32,
                     );
+                    self.mesh_instances_dirty = true;
                     cpu_binned_mesh_instance_buffer.push(CpuRenderBinnedMeshInstance::default());
                     vacant_entry.insert(render_bin_buffer_index);
                     render_bin_buffer_index
@@ -308,8 +314,15 @@ impl RenderMultidrawableBatchSetGpuBuffers {
 
         // Place the entry in the instance buffer at the proper spot. Also, save
         // the entity and bin index in the CPU-side array.
-        self.render_binned_mesh_instance_buffer.values_mut()
-            [render_binned_mesh_instance_buffer_index.0 as usize] = gpu_render_bin_entry;
+        // mudcrab: a re-inserted entity usually keeps its entry, which needs no upload.
+        let entry = &mut self.render_binned_mesh_instance_buffer.values_mut()
+            [render_binned_mesh_instance_buffer_index.0 as usize];
+        if entry.input_uniform_index != gpu_render_bin_entry.input_uniform_index
+            || entry.bin_index != gpu_render_bin_entry.bin_index
+        {
+            *entry = gpu_render_bin_entry;
+            self.mesh_instances_dirty = true;
+        }
         cpu_binned_mesh_instance_buffer[render_binned_mesh_instance_buffer_index.0 as usize] =
             CpuRenderBinnedMeshInstance {
                 main_entity,
@@ -357,6 +370,7 @@ impl RenderMultidrawableBatchSetGpuBuffers {
         cpu_binned_mesh_instance_buffer.swap_remove(old_index.0 as usize);
         self.render_binned_mesh_instance_buffer
             .swap_remove(old_index.0 as usize);
+        self.mesh_instances_dirty = true;
 
         // Both `render_binned_mesh_instance_buffer` and
         // `cpu_binned_mesh_instance_buffer` must be parallel arrays, so assert
@@ -587,6 +601,7 @@ where
         // parameters offset.
         let indirect_parameters_offset = self.indirect_parameters_offset_to_bin_index.len() as u32;
         self.indirect_parameters_offset_to_bin_index.push(bin_index);
+        self.gpu_buffers.indirect_parameters_offsets_dirty = true;
 
         // Update the reverse mapping from bin index to indirect parameters offset.
         if bin_index.0 as usize
@@ -617,6 +632,7 @@ where
         self.bin_key_to_bin_index.remove(bin_key);
         self.bin_free_list.push(bin_index);
         self.bins[bin_index.0 as usize] = None;
+        self.gpu_buffers.indirect_parameters_offsets_dirty = true;
 
         // Remove the indirect parameters offset corresponding to the bin. Note
         // that indirect parameters must be tightly packed. Thus we must use

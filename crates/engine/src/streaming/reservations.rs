@@ -383,6 +383,8 @@ impl MemoryLedger {
         self.resources
             .iter()
             .filter(|(_, record)| record.owners.is_empty())
+            // Usually there is none, and the ledger holds thousands of resources.
+            .take(self.totals.orphan_resources as usize)
             .map(|(key, _)| key.as_str())
     }
 

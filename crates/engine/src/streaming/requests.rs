@@ -2,7 +2,7 @@
 
 use super::{
     CellStatus, PendingModel, RenderOrigin, StreamingWorld,
-    admission::{SceneAdmission, SceneDemand, SceneJobStatus, SceneKey},
+    admission::{SceneAdmission, SceneDemand, SceneJobStatus, SceneKey, SceneKeyParts},
     priority::{self, DemandPriority, PriorityView},
     runtime::StreamingRuntime,
 };
@@ -13,6 +13,7 @@ use crate::{
 };
 use bevy::{
     asset::{LoadState, RecursiveDependencyLoadState},
+    ecs::entity::EntityHashSet,
     gltf::GltfAssetLabel,
     math::DVec3,
     prelude::*,
@@ -20,7 +21,7 @@ use bevy::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
@@ -93,7 +94,17 @@ impl StalledLoads {
 #[derive(Resource)]
 pub(super) struct SceneSchedulingState {
     pack_identity: String,
-    reconciled_subscribers: std::collections::HashSet<Entity>,
+    reconciled_subscribers: EntityHashSet,
+    /// The last pass left handles to hand out.
+    fanout_cut: bool,
+    /// Consecutive frames whose reconciliation could be put off (see [`PAUSED_RECONCILE_FRAMES`]).
+    paused_frames: u32,
+    /// Frames in a row that put admission off after a cell commit.
+    commit_waits: u32,
+    /// The last full pass tried every queued job, and each was refused its reservation.
+    all_refused: bool,
+    /// Demands the last full pass left without a handle.
+    relevant_unassigned: usize,
     stalled: StalledLoads,
     pub dispatch_choices: u64,
     pub activation_choices: u64,
@@ -116,6 +127,11 @@ impl FromWorld for SceneSchedulingState {
         };
         Self {
             reconciled_subscribers: default(),
+            fanout_cut: false,
+            paused_frames: 0,
+            commit_waits: 0,
+            all_refused: false,
+            relevant_unassigned: 0,
             stalled: default(),
             pack_identity: format!(
                 "{}#{}",
@@ -205,6 +221,15 @@ fn job_status(server: &AssetServer, handle: &Handle<WorldAsset>) -> SceneJobStat
     }
 }
 
+/// While no scene job can start, demand is reconciled once in this many frames.
+const PAUSED_RECONCILE_FRAMES: u32 = 8;
+/// The most frames in a row that cell commits may put off scene admission.
+const MAX_COMMIT_WAITS: u32 = 3;
+/// Placements that receive their handle in one pass however long it takes, and the time after which
+/// the rest waits for the next frame.
+const MIN_FANOUT: usize = 64;
+const MAX_FANOUT_TIME: Duration = Duration::from_micros(1000);
+
 pub(super) fn dispatch_scene_requests(world: &mut World) {
     let config = world.resource::<EngineConfig>();
     if !enabled(config) {
@@ -235,23 +260,31 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             (
                 entity,
                 request.allow_retry,
-                SceneKey {
+                SceneKey::from(SceneKeyParts {
                     canonical_path: request.path.clone(),
                     build_identity: Some(pack_identity.clone()),
                     content_identity: request.content_identity.clone(),
-                },
+                }),
             )
         })
         .collect();
     let mut live_requests = world.query::<(Entity, &SceneRequest)>();
     let mut all_assigned = true;
-    let live: std::collections::HashSet<_> = live_requests
+    // Requests without a handle whose cell is resident. A request of a cell that is not resident
+    // is no demand yet, and becomes one without any change to the request itself.
+    let mut relevant_unassigned = 0usize;
+    let streaming = world.resource::<StreamingWorld>();
+    let live: EntityHashSet = live_requests
         .iter(world)
         .map(|(entity, request)| {
-            all_assigned &= request.handle.is_some();
+            if request.handle.is_none() {
+                all_assigned = false;
+                relevant_unassigned += usize::from(relevant(request, streaming));
+            }
             entity
         })
         .collect();
+    let exp_live = started.elapsed();
     let admission = world.resource::<SceneAdmission>();
     if keys.is_empty()
         && all_assigned
@@ -273,6 +306,54 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             .record_elapsed("streaming/admit_scenes", started);
         return;
     }
+    // Nothing is new, no load finished, and no job could start: only withdrawals and refused
+    // reservations could change, and those can wait a few frames.
+    if keys.is_empty()
+        && !world.resource::<SceneSchedulingState>().fanout_cut
+        && (!select_new_jobs
+            || all_assigned
+            || world.resource::<SceneSchedulingState>().all_refused
+            || (ordinary_intake && admission.available_slots(cap) == 0))
+        && relevant_unassigned == world.resource::<SceneSchedulingState>().relevant_unassigned
+        && admission
+            .loading_handles()
+            .all(|handle| job_status(&server, handle) == SceneJobStatus::Loading)
+        && live
+            == world
+                .resource::<SceneSchedulingState>()
+                .reconciled_subscribers
+    {
+        let mut state = world.resource_mut::<SceneSchedulingState>();
+        state.paused_frames = state.paused_frames.wrapping_add(1);
+        if !state.paused_frames.is_multiple_of(PAUSED_RECONCILE_FRAMES) {
+            world
+                .resource_mut::<ProfilingState>()
+                .record_elapsed("streaming/admit_scenes", started);
+            return;
+        }
+    }
+    // A frame that committed cells is already full, and their requests can start next frame. Cells
+    // can arrive on consecutive frames, so the wait is bounded. Never while a loading phase waits for the world to be ready.
+    let committed = world
+        .get_resource::<super::StreamingCommitBudget>()
+        .is_some_and(|budget| budget.commits != 0);
+    let loading_phase = world
+        .get_resource::<super::LoadingPhase>()
+        .is_some_and(super::LoadingPhase::is_active);
+    let mut state = world.resource_mut::<SceneSchedulingState>();
+    if committed && !loading_phase && state.commit_waits < MAX_COMMIT_WAITS {
+        state.commit_waits += 1;
+        world
+            .resource_mut::<ProfilingState>()
+            .record_elapsed("streaming/admit_scenes", started);
+        return;
+    }
+    state.commit_waits = 0;
+    let mut exp_marks = vec![
+        ("exp/adm_1live", exp_live),
+        ("exp/adm_2early", started.elapsed()),
+    ];
+    let exp_t = Instant::now();
     for (entity, allow_retry, key) in keys {
         if allow_retry {
             let previous = world.resource::<SceneAdmission>().handle(&key);
@@ -297,6 +378,8 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         }
         world.entity_mut(entity).insert(SceneRequestKey(key));
     }
+    exp_marks.push(("exp/adm_3keys", exp_t.elapsed()));
+    let exp_t = Instant::now();
     let view = if prioritize || mandatory_jobs != 0 {
         priority_view(world)
     } else {
@@ -307,9 +390,16 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
         forward: DVec3::NAN,
     });
     let mut requests = world.query::<(Entity, &SceneRequestKey, &SceneRequest)>();
+    // A subscriber that already had its handle last time has nothing left to decide.
+    let mut settled = EntityHashSet::default();
+    let admission = world.resource::<SceneAdmission>();
     let demands: Vec<_> = requests
         .iter(world)
-        .filter(|(_, _, request)| {
+        .filter(|(entity, key, request)| {
+            if request.handle.is_some() && admission.is_settled(*entity, &key.0) {
+                settled.insert(*entity);
+                return false;
+            }
             request.handle.is_some() || relevant(request, world.resource::<StreamingWorld>())
         })
         .map(|(entity, key, request)| SceneDemand {
@@ -319,8 +409,10 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             priority: request.sequence,
         })
         .collect();
-    let mut priorities: BTreeMap<SceneKey, Vec<DemandPriority>> = BTreeMap::new();
-    let mut placement_costs: BTreeMap<SceneKey, Vec<(Entity, bool)>> = BTreeMap::new();
+    exp_marks.push(("exp/adm_4demands", exp_t.elapsed()));
+    let exp_t = Instant::now();
+    let mut priorities: HashMap<SceneKey, Vec<DemandPriority>> = HashMap::default();
+    let mut placement_costs: HashMap<SceneKey, Vec<(Entity, bool)>> = HashMap::default();
     for demand in &demands {
         if !select_new_jobs {
             break;
@@ -346,17 +438,27 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             .or_default()
             .push(priority);
     }
+    exp_marks.push(("exp/adm_5priorities", exp_t.elapsed()));
+    let exp_t = Instant::now();
     world
         .resource_mut::<SceneAdmission>()
-        .reconcile_demands(demands.iter().cloned());
+        .reconcile_changes(&settled, demands.iter().cloned());
+    exp_marks.push(("exp/adm_6reconcile", exp_t.elapsed()));
+    let exp_t = Instant::now();
     // These handles are already owned by the loader. Adoption accounts for them
     // even when a newly enabled reservation cannot fit the ordinary allowance.
-    let tracked = world.resource::<SceneAdmission>().tracked_jobs();
-    if let Some(mut runtime) = world.get_resource_mut::<StreamingRuntime>() {
-        for (key, id) in tracked {
-            runtime.adopt_scene(&key, id);
-        }
+    if world.contains_resource::<StreamingRuntime>() {
+        world.resource_scope(|world, mut admission: Mut<SceneAdmission>| {
+            let mut runtime = world.resource_mut::<StreamingRuntime>();
+            for (key, id) in admission.unadopted_jobs() {
+                if runtime.adopt_scene(&key, id) {
+                    admission.mark_adopted(&key);
+                }
+            }
+        });
     }
+    exp_marks.push(("exp/adm_7adopt", exp_t.elapsed()));
+    let exp_t = Instant::now();
     let jobs = world.resource::<SceneAdmission>().jobs();
     let mut loading = Vec::new();
     for (key, handle) in jobs {
@@ -380,6 +482,8 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             "scene load has no terminal loader state; its admission slot stays held until it completes or is cancelled"
         );
     }
+    exp_marks.push(("exp/adm_8status", exp_t.elapsed()));
+    let exp_t = Instant::now();
     let cleanup_waiting: std::collections::HashSet<_> = requests
         .iter(world)
         .filter(|(_, _, request)| {
@@ -467,6 +571,8 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             .then_with(|| queued[left].1.compare_age(&queued[right].1))
             .then_with(|| left.cmp(&right))
     });
+    exp_marks.push(("exp/adm_9rank", exp_t.elapsed()));
+    let exp_t = Instant::now();
     let mut normal_cursor = 0;
     let mut aged_cursor = 0;
     let mut used = vec![false; queued.len()];
@@ -535,13 +641,21 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             break;
         }
     }
+    exp_marks.push(("exp/adm_Adispatch", exp_t.elapsed()));
+    let exp_t = Instant::now();
     {
         let mut scheduling = world.resource_mut::<SceneSchedulingState>();
         scheduling.dispatch_choices = choices;
+        scheduling.all_refused =
+            attempts != 0 && attempts == queued.len() && dispatched == 0 && slots != 0;
         scheduling.reservation_retries = retries;
         scheduling.reservation_attempts = retry_sequence;
     }
     // Fan out the same strong handle, including failure, without a new AssetServer::load.
+    let mut left_unassigned = 0usize;
+    let mut assigned = 0usize;
+    let mut fanout_cut = false;
+    let fanout_started = Instant::now();
     for demand in demands {
         if world
             .get::<SceneRequest>(demand.subscriber)
@@ -552,8 +666,16 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             continue;
         }
         let Some(handle) = world.resource::<SceneAdmission>().handle(&demand.key) else {
+            left_unassigned += 1;
             continue;
         };
+        // A cell can bring hundreds of placements of models that are already loaded. The rest
+        // follows next frame.
+        if !loading_phase && assigned >= MIN_FANOUT && fanout_started.elapsed() >= MAX_FANOUT_TIME {
+            fanout_cut = true;
+            left_unassigned += 1;
+            continue;
+        }
         let collision = physics
             && world
                 .get::<SceneRequest>(demand.subscriber)
@@ -565,10 +687,12 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
                 runtime.reserve_scene_placement(&demand.key, demand.subscriber, collision)
             })
         {
+            left_unassigned += 1;
             continue;
         }
         let mut request = world.get_mut::<SceneRequest>(demand.subscriber).unwrap();
         request.handle = Some(handle.clone());
+        assigned += 1;
         let sequence = request.sequence;
         let queued_at = request.started;
         world.entity_mut(demand.subscriber).insert(PendingModel {
@@ -580,10 +704,14 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
             .resource_mut::<ProfilingState>()
             .record_completed_latency_elapsed("streaming/scene_admission_wait", queued_at);
     }
+    exp_marks.push(("exp/adm_Bfanout", exp_t.elapsed()));
     let stats = world.resource::<SceneAdmission>().stats();
-    world
-        .resource_mut::<SceneSchedulingState>()
-        .reconciled_subscribers = live;
+    {
+        let mut scheduling = world.resource_mut::<SceneSchedulingState>();
+        scheduling.reconciled_subscribers = live;
+        scheduling.relevant_unassigned = left_unassigned;
+        scheduling.fanout_cut = fanout_cut;
+    }
     let mut profiler = world.resource_mut::<ProfilingState>();
     for (name, count) in [
         ("active_jobs", stats.active_jobs),
@@ -611,6 +739,9 @@ pub(super) fn dispatch_scene_requests(world: &mut World) {
     if control.is_some() {
         profiler.set_gauge("admission/effective_job_limit", cap as f64);
         profiler.set_gauge("admission/reservation_attempts_this_frame", attempts as f64);
+    }
+    for (name, took) in exp_marks {
+        profiler.record_micros(name, took.as_micros() as u64);
     }
     profiler.record_elapsed("streaming/admit_scenes", started);
 }
@@ -1372,10 +1503,12 @@ mod tests {
 
     #[test]
     fn stalled_loads_report_once_per_interval_and_restart_after_leaving() {
-        let key = |path: &str| SceneKey {
-            canonical_path: path.to_owned(),
-            build_identity: None,
-            content_identity: None,
+        let key = |path: &str| {
+            SceneKey::from(SceneKeyParts {
+                canonical_path: path.to_owned(),
+                build_identity: None,
+                content_identity: None,
+            })
         };
         let slow = key("slow.glb");
         let origin = Instant::now();

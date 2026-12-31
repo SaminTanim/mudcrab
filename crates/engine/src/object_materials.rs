@@ -624,7 +624,22 @@ fn bind_swapped<M: SwappedMaterial>(
     Some(Ok(()))
 }
 
-/// Copies of the loaded images in the colour space and sampler of the slots they take. TX00 is
+/// Whether two samplers read an image the same way. Labels do not count.
+fn same_sampler(left: &ImageSampler, right: &ImageSampler) -> bool {
+    match (left, right) {
+        (ImageSampler::Default, ImageSampler::Default) => true,
+        (ImageSampler::Descriptor(left), ImageSampler::Descriptor(right)) => {
+            let unlabelled = |sampler: &ImageSamplerDescriptor| ImageSamplerDescriptor {
+                label: None,
+                ..sampler.clone()
+            };
+            unlabelled(left).as_wgpu() == unlabelled(right).as_wgpu()
+        }
+        _ => false,
+    }
+}
+
+/// The loaded images, or copies of them, in the colour space and sampler of the slots they take. TX00 is
 /// colour, which only a profile that decodes sRGB views as sRGB; TX01 is direction data.
 fn swap_textures(
     model: &StandardMaterial,
@@ -674,6 +689,20 @@ fn swap_textures(
         } else {
             image.texture_descriptor.format.remove_srgb_suffix()
         };
+        // The loaded image often already is what the slot takes. A copy costs the whole texture on
+        // this thread, and its own video memory.
+        if image.texture_descriptor.format == format
+            && image
+                .texture_view_descriptor
+                .as_ref()
+                .is_none_or(|view| view.format.is_none_or(|viewed| viewed == format))
+            && sampler
+                .as_ref()
+                .is_none_or(|sampler| same_sampler(sampler, &image.sampler))
+        {
+            return Ok(Some(handles[path].clone()));
+        }
+        info!(path, bytes = image.data.as_ref().map(Vec::len), ?format, have = ?image.texture_descriptor.format, want_sampler = ?sampler, have_sampler = ?image.sampler, "EXP swap copy");
         let mut replacement = image.clone();
         if let Some(sampler) = sampler {
             replacement.sampler = sampler;

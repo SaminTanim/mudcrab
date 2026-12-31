@@ -97,6 +97,16 @@ fn retire_render_app(main_world: &mut World) -> Option<SubApp> {
                 })
                 .pop()
                 .flatten()
+                .map(|mut render_app| {
+                    // The windows go away next, so nothing may still be presenting to them.
+                    if let Some(mut tail) = render_app
+                        .world_mut()
+                        .get_resource_mut::<bevy::render::renderer::FrameTail>()
+                    {
+                        tail.join();
+                    }
+                    render_app
+                })
         })
     })
 }

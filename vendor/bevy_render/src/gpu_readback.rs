@@ -352,6 +352,13 @@ pub(crate) fn submit_readback_commands(world: &World, command_encoder: &mut Comm
     }
 }
 
+/// mudcrab: whether this frame copies anything back to the CPU.
+pub(crate) fn readbacks_requested(world: &World) -> bool {
+    world
+        .get_resource::<GpuReadbacks>()
+        .is_some_and(|readbacks| !readbacks.requested.is_empty())
+}
+
 /// Move requested readbacks to mapped readbacks after commands have been submitted in render system
 fn map_buffers(mut readbacks: ResMut<GpuReadbacks>) {
     let requested = readbacks.requested.drain(..).collect::<Vec<GpuReadback>>();

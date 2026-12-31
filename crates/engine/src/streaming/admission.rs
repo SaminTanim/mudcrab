@@ -1,16 +1,63 @@
 //! Shared Scene(0) job admission. Counts bound outstanding scene jobs, not bytes,
 //! dependency requests, decode memory, GPU residency, or frame duration.
 
-use bevy::{prelude::*, world_serialization::WorldAsset};
-use std::collections::{BTreeMap, HashSet};
+use bevy::{
+    ecs::entity::{EntityHashMap, EntityHashSet},
+    prelude::*,
+    world_serialization::WorldAsset,
+};
+use std::{collections::HashMap, sync::Arc};
 
 /// Caller supplies a canonical converted path within the one active asset pack.
 /// Identity fields prevent stale pack/chunk demand from reusing another record.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct SceneKey {
+pub(crate) struct SceneKeyParts {
     pub canonical_path: String,
     pub build_identity: Option<String>,
     pub content_identity: Option<String>,
+}
+
+/// Shared [`SceneKeyParts`]. Reconciliation copies the key of every live request several times, so a
+/// copy must not allocate. Keys compare by content; copies of one key compare by address.
+#[derive(Clone, Debug, Hash)]
+pub(crate) struct SceneKey(Arc<SceneKeyParts>);
+
+impl From<SceneKeyParts> for SceneKey {
+    fn from(parts: SceneKeyParts) -> Self {
+        Self(Arc::new(parts))
+    }
+}
+
+impl std::ops::Deref for SceneKey {
+    type Target = SceneKeyParts;
+
+    fn deref(&self) -> &SceneKeyParts {
+        &self.0
+    }
+}
+
+impl PartialEq for SceneKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl Eq for SceneKey {}
+
+impl PartialOrd for SceneKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SceneKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            std::cmp::Ordering::Equal
+        } else {
+            self.0.cmp(&other.0)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -44,15 +91,21 @@ enum Job {
 }
 
 struct Record {
-    subscribers: HashSet<Entity>,
+    subscribers: EntityHashSet,
     priority: u64,
     sequence: u64,
     job: Job,
+    /// The byte ledger knows this job.
+    adopted: bool,
 }
 
 #[derive(Resource, Default)]
 pub(crate) struct SceneAdmission {
-    records: BTreeMap<SceneKey, Record>,
+    records: HashMap<SceneKey, Record>,
+    /// Subscribers that hold their record's handle. Their demand cannot change until they leave.
+    settled: EntityHashMap<SceneKey>,
+    /// The other subscribers of the last reconciliation.
+    open: Vec<(Entity, SceneKey)>,
     next_sequence: u64,
     dispatched_total: u64,
     completed_total: u64,
@@ -60,6 +113,8 @@ pub(crate) struct SceneAdmission {
     canceled_total: u64,
     peak_active: usize,
     active_jobs: usize,
+    /// Counts removed records.
+    removals: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
@@ -77,22 +132,58 @@ pub(crate) struct AdmissionStats {
 }
 
 impl SceneAdmission {
-    /// Call with the complete live full-cell AND LOD subscriber set each frame.
+    /// Call with the complete live full-cell AND LOD subscriber set.
     /// Loading jobs survive subscriber removal until explicit terminal status.
+    #[cfg(test)]
     pub fn reconcile_demands(&mut self, demands: impl IntoIterator<Item = SceneDemand>) {
-        for record in self.records.values_mut() {
-            record.subscribers.clear();
-            record.priority = u64::MAX;
+        self.reconcile_changes(&EntityHashSet::default(), demands);
+    }
+
+    /// Whether an earlier reconciliation saw this subscriber with this key and its handle.
+    pub fn is_settled(&self, subscriber: Entity, key: &SceneKey) -> bool {
+        self.settled
+            .get(&subscriber)
+            .is_some_and(|settled| settled == key)
+    }
+
+    /// Reconcile with the live subscriber set, given as the settled subscribers that remain and
+    /// the demand of every other one. Loading jobs survive subscriber removal until explicit
+    /// terminal status.
+    pub fn reconcile_changes(
+        &mut self,
+        remaining: &EntityHashSet,
+        demands: impl IntoIterator<Item = SceneDemand>,
+    ) {
+        let mut left = std::mem::take(&mut self.open);
+        self.settled.retain(|subscriber, key| {
+            let stays = remaining.contains(subscriber);
+            if !stays {
+                left.push((*subscriber, key.clone()));
+            }
+            stays
+        });
+        for (subscriber, key) in &left {
+            if let Some(record) = self.records.get_mut(key) {
+                record.subscribers.remove(subscriber);
+                // Only queued records are ranked, and all of their subscribers are open.
+                record.priority = u64::MAX;
+            }
         }
         for demand in demands {
             let sequence = self.next_sequence;
+            if demand.existing_handle.is_some() {
+                self.settled.insert(demand.subscriber, demand.key.clone());
+            } else {
+                self.open.push((demand.subscriber, demand.key.clone()));
+            }
             let record = self.records.entry(demand.key).or_insert_with(|| {
                 self.next_sequence = self.next_sequence.saturating_add(1);
                 Record {
-                    subscribers: HashSet::new(),
+                    subscribers: EntityHashSet::default(),
                     priority: u64::MAX,
                     sequence,
                     job: Job::Queued,
+                    adopted: false,
                 }
             });
             record.subscribers.insert(demand.subscriber);
@@ -108,8 +199,41 @@ impl SceneAdmission {
                 self.active_jobs += 1;
             }
         }
-        self.prune_unowned_terminal();
+        // Only a record that lost a subscriber can have become unowned here.
+        for (_, key) in left {
+            if self.records.get(&key).is_some_and(|record| {
+                record.subscribers.is_empty()
+                    && !matches!(
+                        record.job,
+                        Job::Dispatched {
+                            status: SceneJobStatus::Loading,
+                            ..
+                        }
+                    )
+            }) {
+                self.records.remove(&key);
+                self.removals = self.removals.wrapping_add(1);
+            }
+        }
         self.peak_active = self.peak_active.max(self.active_jobs());
+    }
+
+    /// The jobs that the byte ledger has not accepted yet; see [`Self::mark_adopted`].
+    pub(super) fn unadopted_jobs(&self) -> Vec<(SceneKey, AssetId<WorldAsset>)> {
+        self.records
+            .iter()
+            .filter(|(_, record)| !record.adopted)
+            .filter_map(|(key, record)| match &record.job {
+                Job::Queued => None,
+                Job::Dispatched { handle, .. } => Some((key.clone(), handle.id())),
+            })
+            .collect()
+    }
+
+    pub(super) fn mark_adopted(&mut self, key: &SceneKey) {
+        if let Some(record) = self.records.get_mut(key) {
+            record.adopted = true;
+        }
     }
 
     /// A snapshot of candidates; caller must dispatch each once before asking again.
@@ -174,6 +298,19 @@ impl SceneAdmission {
             .collect()
     }
 
+    /// The handles of [`Self::jobs`], without copying their keys.
+    pub(super) fn loading_handles(&self) -> impl Iterator<Item = &Handle<WorldAsset>> {
+        self.records
+            .values()
+            .filter_map(|record| match &record.job {
+                Job::Dispatched {
+                    handle,
+                    status: SceneJobStatus::Loading,
+                } => Some(handle),
+                _ => None,
+            })
+    }
+
     /// Terminal status cannot be changed back to Loading by new subscribers.
     pub fn set_status(&mut self, key: &SceneKey, status: SceneJobStatus) {
         let Some(record) = self.records.get_mut(key) else {
@@ -211,6 +348,7 @@ impl SceneAdmission {
             )
         {
             self.records.remove(key);
+            self.removals = self.removals.wrapping_add(1);
         }
     }
 
@@ -228,7 +366,7 @@ impl SceneAdmission {
     pub fn retry_failed_if_unowned(
         &mut self,
         key: &SceneKey,
-        live_subscribers: &HashSet<Entity>,
+        live_subscribers: &EntityHashSet,
     ) -> bool {
         let removable = self.records.get(key).is_some_and(|record| {
             matches!(
@@ -241,6 +379,7 @@ impl SceneAdmission {
         });
         if removable {
             self.records.remove(key);
+            self.removals = self.removals.wrapping_add(1);
         }
         removable
     }
@@ -250,6 +389,7 @@ impl SceneAdmission {
     }
 
     /// Weak IDs include loading orphans, so byte reservations survive owner loss.
+    #[cfg(test)]
     pub(super) fn tracked_jobs(&self) -> Vec<(SceneKey, AssetId<WorldAsset>)> {
         self.records
             .iter()
@@ -258,6 +398,18 @@ impl SceneAdmission {
                 Job::Dispatched { handle, .. } => Some((key.clone(), handle.id())),
             })
             .collect()
+    }
+
+    /// Changes whenever a job may have left.
+    pub(super) fn removals(&self) -> u64 {
+        self.removals
+    }
+
+    /// Whether [`Self::tracked_jobs`] holds this key.
+    pub(super) fn has_job(&self, key: &SceneKey) -> bool {
+        self.records
+            .get(key)
+            .is_some_and(|record| matches!(record.job, Job::Dispatched { .. }))
     }
 
     pub fn queued_jobs(&self) -> usize {
@@ -306,19 +458,6 @@ impl SceneAdmission {
             peak_active: self.peak_active,
         }
     }
-
-    fn prune_unowned_terminal(&mut self) {
-        self.records.retain(|_, record| {
-            !record.subscribers.is_empty()
-                || matches!(
-                    record.job,
-                    Job::Dispatched {
-                        status: SceneJobStatus::Loading,
-                        ..
-                    }
-                )
-        });
-    }
 }
 
 #[cfg(test)]
@@ -326,11 +465,11 @@ mod tests {
     use super::*;
 
     fn key(path: &str) -> SceneKey {
-        SceneKey {
+        SceneKey::from(SceneKeyParts {
             canonical_path: path.into(),
             build_identity: Some("pack-a".into()),
             content_identity: None,
-        }
+        })
     }
     fn demand(path: &str, subscriber: u32) -> SceneDemand {
         SceneDemand {
@@ -402,7 +541,11 @@ mod tests {
         assert!(admission.handle(&key("a")).is_some());
         assert!(admission.queued_keys(1).is_empty());
         let mut other = demand("a", 3);
-        other.key.content_identity = Some("different-chunk".into());
+        other.key = SceneKeyParts {
+            content_identity: Some("different-chunk".into()),
+            ..(*other.key).clone()
+        }
+        .into();
         admission.reconcile_demands([demand("a", 2), other.clone()]);
         assert_eq!(admission.queued_keys(1), vec![other.key]);
     }
@@ -426,14 +569,16 @@ mod tests {
         let mut admission = SceneAdmission::default();
         admission.reconcile_demands([demand("a", 1), demand("a", 2)]);
         dispatch(&mut admission, "a");
-        assert!(!admission.retry_failed_if_unowned(&key("a"), &HashSet::new()));
+        assert!(!admission.retry_failed_if_unowned(&key("a"), &EntityHashSet::default()));
         assert_eq!(admission.active_jobs(), 1);
         admission.set_status(&key("a"), SceneJobStatus::Failed);
         let owner = Entity::from_raw_u32(2).unwrap();
-        assert!(!admission.retry_failed_if_unowned(&key("a"), &HashSet::from([owner])));
+        assert!(!admission.retry_failed_if_unowned(&key("a"), &EntityHashSet::from_iter([owner])));
         assert!(admission.handle(&key("a")).is_some());
         let new_owner = Entity::from_raw_u32(3).unwrap();
-        assert!(admission.retry_failed_if_unowned(&key("a"), &HashSet::from([new_owner])));
+        assert!(
+            admission.retry_failed_if_unowned(&key("a"), &EntityHashSet::from_iter([new_owner]))
+        );
         assert!(admission.handle(&key("a")).is_none());
         admission.reconcile_demands([demand("a", 3)]);
         assert_eq!(admission.queued_keys(1), vec![key("a")]);

@@ -12,7 +12,9 @@ use super::{
     reservations::{MemoryLedger, ResourceReservation},
 };
 use crate::nif_depth::NifDepthMaterial;
+use crate::nif_material::{EffectPaletteDepthMaterial, EffectPaletteMaterial};
 use crate::skin_material::{SkyrimSkinDepthMaterial, SkyrimSkinMaterial};
+use crate::streaming_preparation::EffectPaletteStores;
 use crate::{
     config::EngineConfig,
     profiling::ProfilingState,
@@ -42,7 +44,7 @@ use shared::streaming_costs::{
 };
 use std::{
     any::TypeId,
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 };
 
 const MIB: u64 = 1024 * 1024;
@@ -99,8 +101,26 @@ struct ResourceWatch {
     unobserved_scenes: HashSet<AssetId<WorldAsset>>,
 }
 
+/// The queries [`update_streaming_control`] runs every frame.
+struct ControlQueries {
+    models: QueryState<(&'static PendingModel, Option<&'static SceneRequest>)>,
+    requests: QueryState<&'static SceneRequest>,
+    pending: QueryState<(), (With<PendingAssetProfile>, With<WorldAssetRoot>)>,
+}
+
+impl FromWorld for ControlQueries {
+    fn from_world(world: &mut World) -> Self {
+        Self {
+            models: world.query(),
+            requests: world.query(),
+            pending: world.query_filtered(),
+        }
+    }
+}
+
 #[derive(Resource)]
 pub(crate) struct StreamingRuntime {
+    control_queries: Option<Box<ControlQueries>>,
     enabled: bool,
     pub decision: Option<ControllerDecision>,
     pub snapshot: Option<RuntimeSnapshot>,
@@ -111,10 +131,21 @@ pub(crate) struct StreamingRuntime {
     pack_identity: String,
     ledger: MemoryLedger,
     scenes: BTreeMap<SceneKey, SceneReservation>,
+    /// The removal count and number of scenes when every scene was last seen to have its job.
+    scenes_checked: Option<(u64, usize)>,
     cells: HashMap<CellKey, CellReservation>,
     placements: HashMap<Entity, String>,
+    terrain_batches: HashMap<Entity, String>,
     watches: BTreeMap<String, ResourceWatch>,
-    prepared_resources: HashSet<String>,
+    // Read for every watch and placement each frame.
+    prepared_resources: bevy::platform::collections::HashSet<String>,
+    /// Every watch that is orphaned or not prepared yet, and possibly some that no longer are. The
+    /// ownership pass visits these instead of every watch.
+    open_watches: BTreeSet<String>,
+    /// Placements whose claim is not prepared yet.
+    open_placements: HashSet<Entity>,
+    /// Orphans of which only images in use elsewhere remain; see [`only_shared_images_remain`].
+    shared_orphans: HashSet<String>,
     next_resource: u64,
     frame: u64,
     previous_camera: Option<(DVec3, DVec3, u32)>,
@@ -190,10 +221,16 @@ impl FromWorld for StreamingRuntime {
             pack_identity: format!("{}#{fingerprint}", config.assets_dir.display()),
             ledger: default(),
             scenes: default(),
+            scenes_checked: None,
             cells: default(),
             placements: default(),
+            terrain_batches: default(),
             watches: default(),
+            control_queries: None,
             prepared_resources: default(),
+            open_watches: default(),
+            open_placements: default(),
+            shared_orphans: default(),
             next_resource: 0,
             frame: 0,
             previous_camera: None,
@@ -260,8 +297,15 @@ impl StreamingRuntime {
         root_entity: Option<Entity>,
         texture_path: Option<String>,
     ) {
+        self.open_watches.insert(resource.clone());
         if let Some(watch) = self.watches.get_mut(&resource) {
-            watch.orphaned_frame = None;
+            if watch.orphaned_frame.take().is_some() {
+                // The new owner loads its own data. The old identities would never become ready.
+                watch.demand.meshes.clear();
+                watch.demand.images.clear();
+                watch.demand.materials.clear();
+                self.shared_orphans.remove(&resource);
+            }
             if root_scene.is_some() {
                 watch.root_scene = root_scene;
             }
@@ -284,6 +328,13 @@ impl StreamingRuntime {
                 unobserved_scenes: HashSet::new(),
             },
         );
+    }
+
+    /// Whether the last owner of a resource left and its data may still be on its way out.
+    fn retiring(&self, resource: &str) -> bool {
+        self.ledger.contains_resource(resource)
+            && !self.ledger.resource_has_owners(resource)
+            && !self.shared_orphans.contains(resource)
     }
 
     fn resource_key(&self, path: &str, content: Option<&str>) -> String {
@@ -329,9 +380,7 @@ impl StreamingRuntime {
             let resource = self.resource_key(path, content);
             // A disposed loader may create a new GPU generation while the old
             // one is still retiring. Wait rather than charging both copies once.
-            if self.ledger.contains_resource(&resource)
-                && !self.ledger.resource_has_owners(&resource)
-            {
+            if self.retiring(&resource) {
                 return false;
             }
             bundle.push(ResourceReservation {
@@ -399,6 +448,7 @@ impl StreamingRuntime {
             debug_assert!(accepted);
             self.ledger.detach_resource(&owner, &placement_owner);
             self.add_watch(placement_owner.clone(), None, Some(entity), None);
+            self.open_placements.insert(entity);
             self.placements.insert(entity, placement_owner);
         }
         self.scenes.insert(
@@ -429,6 +479,7 @@ impl StreamingRuntime {
                         watch.demand.materials.clear();
                     }
                     self.prepared_resources.remove(resource);
+                    self.open_watches.insert(resource.clone());
                 }
             }
             scene.id = Some(id);
@@ -443,7 +494,8 @@ impl StreamingRuntime {
     }
 
     /// Already-live work must be counted even if it exceeds the admission limit.
-    pub fn adopt_scene(&mut self, key: &SceneKey, id: AssetId<WorldAsset>) {
+    /// Returns whether the scene is accounted for.
+    pub fn adopt_scene(&mut self, key: &SceneKey, id: AssetId<WorldAsset>) -> bool {
         if !self.scenes.contains_key(key) {
             let limit = self.memory_limit.take();
             let blocked = self.pressure_blocked;
@@ -453,6 +505,7 @@ impl StreamingRuntime {
             self.pressure_blocked = blocked;
         }
         self.bind_scene(key, id);
+        !self.enabled || self.scenes.contains_key(key)
     }
 
     pub(super) fn reserve_placement(
@@ -510,6 +563,7 @@ impl StreamingRuntime {
             return false;
         }
         self.add_watch(resource, None, Some(entity), None);
+        self.open_placements.insert(entity);
         self.placements.insert(entity, owner);
         true
     }
@@ -557,6 +611,7 @@ impl StreamingRuntime {
             return false;
         }
         self.add_watch(owner.clone(), None, Some(entity), None);
+        self.open_placements.insert(entity);
         self.placements.insert(entity, owner);
         true
     }
@@ -652,9 +707,7 @@ impl StreamingRuntime {
             {
                 return false;
             }
-            if self.ledger.contains_resource(&resource)
-                && !self.ledger.resource_has_owners(&resource)
-            {
+            if self.retiring(&resource) {
                 return false;
             }
             bundle.push(ResourceReservation {
@@ -684,13 +737,66 @@ impl StreamingRuntime {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_memory_limit(&mut self, bytes: u64) {
+        self.memory_limit = Some(bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn reserved_totals(&self) -> super::reservations::ReservationTotals {
+        self.ledger.totals()
+    }
+
+    /// Reserve the merged meshes of one LOD chunk before they are built.
+    pub(super) fn reserve_terrain_batch(
+        &mut self,
+        root: Entity,
+        resident_bytes: u64,
+        transient_bytes: u64,
+    ) -> bool {
+        if !self.enabled || self.terrain_batches.contains_key(&root) {
+            return true;
+        }
+        if self.pressure_blocked {
+            return false;
+        }
+        self.next_resource = self.next_resource.saturating_add(1);
+        let owner = format!("terrain-batch:{root:?}:{}", self.next_resource);
+        if !self.ledger.reserve(
+            owner.clone(),
+            vec![ResourceReservation {
+                key: owner.clone(),
+                resident_bytes,
+                transient_bytes,
+            }],
+            self.memory_limit.unwrap_or(0),
+        ) {
+            return false;
+        }
+        // No root entity: the chunk outlives a failed batch, and only the meshes are this claim.
+        self.add_watch(owner.clone(), None, None, None);
+        self.terrain_batches.insert(root, owner);
+        true
+    }
+
     fn abandon(&mut self, owner: &str) {
         for resource in self.ledger.abandon(owner) {
             if let Some(watch) = self.watches.get_mut(&resource) {
                 watch.orphaned_frame = Some(self.frame);
             }
             self.prepared_resources.remove(&resource);
+            self.open_watches.insert(resource);
         }
+    }
+
+    /// What holds cell requests back, for the log.
+    pub(super) fn reservation_summary(&self) -> String {
+        format!(
+            "allowed={} blocked={} limit={:?}",
+            self.cell_requests_allowed(),
+            self.pressure_blocked,
+            self.memory_limit
+        )
     }
 
     pub fn cell_requests_allowed(&self) -> bool {
@@ -761,7 +867,12 @@ pub(super) fn update_streaming_control(world: &mut World) {
             || process.zip(physical).is_some_and(|(rss, total)| {
                 rss > total.saturating_sub(config.streaming_headroom_bytes())
             }));
-    let mut models = world.query::<(&PendingModel, Option<&SceneRequest>)>();
+    // Building a query visits every archetype, so these are kept from frame to frame.
+    let mut queries = runtime
+        .control_queries
+        .take()
+        .unwrap_or_else(|| Box::new(ControlQueries::from_world(world)));
+    let models = &mut queries.models;
     let server = world.resource::<AssetServer>();
     let ready = models
         .iter(world)
@@ -770,16 +881,14 @@ pub(super) fn update_streaming_control(world: &mut World) {
     let mandatory = models
         .iter(world)
         .any(|(_, request)| request.is_some_and(|request| request.collision_candidate));
-    let mut queued_requests = world.query::<&SceneRequest>();
     let mandatory = mandatory
-        || queued_requests.iter(world).any(|request| {
+        || queries.requests.iter(world).any(|request| {
             request.handle.is_none()
                 && request.collision_candidate
                 && requests::relevant(request, world.resource::<StreamingWorld>())
         });
-    let mut pending =
-        world.query_filtered::<(), (With<PendingAssetProfile>, With<WorldAssetRoot>)>();
-    let spawned = pending.iter(world).count();
+    let spawned = queries.pending.iter(world).count();
+    runtime.control_queries = Some(queries);
     let bridge = world.resource::<StreamingPreparationBridge>();
     let gpu = bridge
         .latest()
@@ -904,6 +1013,7 @@ pub(super) fn update_streaming_control(world: &mut World) {
         unobserved_scene_dependencies: runtime
             .watches
             .values()
+            .filter(|watch| !watch.unobserved_scenes.is_empty())
             .flat_map(|watch| watch.unobserved_scenes.iter().copied())
             .collect::<HashSet<_>>()
             .len(),
@@ -937,6 +1047,52 @@ pub(super) fn update_streaming_control(world: &mut World) {
 }
 
 fn cpu_absent(world: &World, watch: &ResourceWatch) -> bool {
+    let server = world.resource::<AssetServer>();
+    let images = world.resource::<Assets<Image>>();
+    cpu_absent_but_for_images(world, watch)
+        && !watch.demand.images.iter().any(|id| {
+            images.contains(*id)
+                || server
+                    .get_load_state(*id)
+                    .is_some_and(|state| matches!(state, LoadState::Loading))
+        })
+}
+
+/// Whether all that is left of an orphan is image files that something else still uses. A new load
+/// gets those same images from the asset server, so it makes no second copy to wait for.
+fn only_shared_images_remain(
+    world: &World,
+    watch: &ResourceWatch,
+    presence: Option<&crate::streaming_preparation::PreparationPresence>,
+    has_render_world: bool,
+) -> bool {
+    let server = world.resource::<AssetServer>();
+    let images = world.resource::<Assets<Image>>();
+    let live = watch
+        .demand
+        .images
+        .iter()
+        .filter(|id| images.contains(**id))
+        .count();
+    live != 0
+        && cpu_absent_but_for_images(world, watch)
+        && watch.demand.images.iter().all(|id| {
+            !images.contains(*id)
+                || server
+                    .get_path(*id)
+                    .is_some_and(|path| path.label().is_none())
+        })
+        && (!has_render_world
+            || presence.is_some_and(|presence| {
+                presence.meshes == Some(0)
+                    && presence.materials == Some(0)
+                    // An image that only the render world still holds is being released.
+                    && presence.images.is_some_and(|present| present <= live)
+            }))
+}
+
+/// [`cpu_absent`], without the images.
+fn cpu_absent_but_for_images(world: &World, watch: &ResourceWatch) -> bool {
     if !watch.unobserved_scenes.is_empty() {
         return false;
     }
@@ -960,12 +1116,6 @@ fn cpu_absent(world: &World, watch: &ResourceWatch) -> bool {
         .meshes
         .iter()
         .any(|id| world.resource::<Assets<Mesh>>().contains(*id))
-        || watch.demand.images.iter().any(|id| {
-            world.resource::<Assets<Image>>().contains(*id)
-                || server
-                    .get_load_state(*id)
-                    .is_some_and(|state| matches!(state, LoadState::Loading))
-        })
     {
         return false;
     }
@@ -997,6 +1147,18 @@ fn cpu_absent(world: &World, watch: &ResourceWatch) -> bool {
                 .get_resource::<Assets<SkyrimSkinDepthMaterial>>()
                 .is_none_or(|assets| {
                     assets.contains(id.typed_debug_checked::<SkyrimSkinDepthMaterial>())
+                })
+        } else if id.type_id() == TypeId::of::<EffectPaletteMaterial>() {
+            world
+                .get_resource::<Assets<EffectPaletteMaterial>>()
+                .is_none_or(|assets| {
+                    assets.contains(id.typed_debug_checked::<EffectPaletteMaterial>())
+                })
+        } else if id.type_id() == TypeId::of::<EffectPaletteDepthMaterial>() {
+            world
+                .get_resource::<Assets<EffectPaletteDepthMaterial>>()
+                .is_none_or(|assets| {
+                    assets.contains(id.typed_debug_checked::<EffectPaletteDepthMaterial>())
                 })
         } else {
             true
@@ -1078,6 +1240,28 @@ fn colliders_installed(world: &World, root: Entity) -> bool {
     true
 }
 
+/// The most frames between two ownership passes. Render observations stay usable for eight frames,
+/// so a pass always finds a fresh one.
+const OWNERSHIP_PASS_FRAMES: u8 = 4;
+
+/// Run [`observe_streaming_ownership`] every few frames. A pass visits every claim, and a claim that
+/// is prepared or released a few frames later only stays charged that much longer. The pass keeps
+/// out of frames that committed cells, and runs every frame while a loading phase waits for it.
+pub(super) fn pace_streaming_ownership(world: &mut World, mut waited: Local<u8>) {
+    let loading = world
+        .get_resource::<super::LoadingPhase>()
+        .is_some_and(super::LoadingPhase::is_active);
+    let busy = world
+        .get_resource::<super::StreamingCommitBudget>()
+        .is_some_and(|budget| budget.commits != 0);
+    *waited += 1;
+    let due = *waited >= OWNERSHIP_PASS_FRAMES - 1 && !busy;
+    if loading || due || *waited >= OWNERSHIP_PASS_FRAMES {
+        *waited = 0;
+        observe_streaming_ownership(world);
+    }
+}
+
 pub(super) fn observe_streaming_ownership(world: &mut World) {
     let Some(mut runtime) = world.remove_resource::<StreamingRuntime>() else {
         return;
@@ -1086,14 +1270,23 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
         world.insert_resource(runtime);
         return;
     }
-    let jobs: BTreeMap<_, _> = world
-        .resource::<SceneAdmission>()
-        .tracked_jobs()
-        .into_iter()
-        .collect();
+    let mut exp_marks: Vec<(&'static str, std::time::Duration)> = Vec::with_capacity(10);
+    let exp_t = std::time::Instant::now();
+    // A scene loses its job only when a record is removed, or when its load never started.
+    let scenes_checked = Some((
+        world.resource::<SceneAdmission>().removals(),
+        runtime.scenes.len(),
+    ));
+    let check_jobs = runtime.scenes_checked != scenes_checked;
+    exp_marks.push(("exp/own_jobs", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     let mut profiles = world.query::<(Entity, &SceneRequestKey, &SceneRequest)>();
-    let pending_keys: HashSet<_> = profiles
-        .iter(world)
+    // Only read for scenes that are not prepared yet.
+    let any_unprepared = runtime.scenes.values().any(|scene| !scene.prepared);
+    let pending_keys: HashSet<_> = any_unprepared
+        .then(|| profiles.iter(world))
+        .into_iter()
+        .flatten()
         .filter(|(entity, _, request)| {
             request.handle.is_some()
                 && (world.get::<PendingAssetProfile>(*entity).is_some()
@@ -1101,14 +1294,18 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
         })
         .map(|(_, key, _)| key.0.clone())
         .collect();
+    exp_marks.push(("exp/own_pending", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     let bridge = world.resource::<StreamingPreparationBridge>().clone();
     let gpu = bridge
         .latest()
         .filter(|snapshot| runtime.frame.saturating_sub(snapshot.source_main_frame) <= 8);
     let mut orphan_owners = vec![];
+    let mut orphan_scenes = vec![];
     for (key, scene) in &mut runtime.scenes {
-        if !jobs.contains_key(key) {
+        if check_jobs && !world.resource::<SceneAdmission>().has_job(key) {
             orphan_owners.push(scene.owner.clone());
+            orphan_scenes.push(key.clone());
             continue;
         }
         if let Some(id) = scene.id
@@ -1121,6 +1318,7 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
                 world.get_resource::<Assets<NifDepthMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinDepthMaterial>>(),
+                EffectPaletteStores::from_world(world),
             );
             for resource in &scene.resources {
                 // Shared textures can have several source scenes. Discovering
@@ -1145,6 +1343,7 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
                 world.get_resource::<Assets<NifDepthMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinDepthMaterial>>(),
+                EffectPaletteStores::from_world(world),
             )
         {
             let demand = scene_demand(
@@ -1154,6 +1353,7 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
                 world.get_resource::<Assets<NifDepthMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinMaterial>>(),
                 world.get_resource::<Assets<SkyrimSkinDepthMaterial>>(),
+                EffectPaletteStores::from_world(world),
             );
             // Every material dependency must have an exact loader identity
             // before catalog entries can be proved unused. Embedded images
@@ -1179,6 +1379,7 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
                             if !runtime.ledger.resource_has_owners(resource) {
                                 watch.orphaned_frame = Some(runtime.frame);
                                 runtime.prepared_resources.remove(resource);
+                                runtime.open_watches.insert(resource.clone());
                             }
                             // Detaching a claim leaves last-owner bytes charged
                             // until CPU and render disposal are both observed.
@@ -1245,24 +1446,28 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             .0
             .retain(|(_, path), _| live_paths.contains(path));
     }
-    runtime.scenes.retain(|key, _| jobs.contains_key(key));
+    exp_marks.push(("exp/own_scenes", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
+    for key in orphan_scenes {
+        runtime.scenes.remove(&key);
+    }
+    runtime.scenes_checked = Some((
+        world.resource::<SceneAdmission>().removals(),
+        runtime.scenes.len(),
+    ));
     for owner in orphan_owners {
         runtime.abandon(&owner);
     }
-    let cells: HashSet<_> = world
-        .resource::<StreamingWorld>()
-        .cells
-        .keys()
-        .copied()
-        .collect();
     let absent_cells: Vec<_> = runtime
         .cells
         .keys()
         .filter(|key| {
             let streaming = world.resource::<StreamingWorld>();
             !streaming.outstanding_cells.contains_key(key)
-                && (!cells.contains(key)
-                    || matches!(streaming.cells.get(key), Some(CellStatus::Failed { .. })))
+                && matches!(
+                    streaming.cells.get(key),
+                    None | Some(CellStatus::Failed { .. })
+                )
         })
         .copied()
         .collect();
@@ -1271,6 +1476,8 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             runtime.abandon(&cell.owner);
         }
     }
+    exp_marks.push(("exp/own_cells", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     for cell in runtime.cells.values_mut() {
         if runtime.prepared_resources.contains(&cell.resource) {
             continue;
@@ -1305,6 +1512,8 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             }
         }
     }
+    exp_marks.push(("exp/own_celldemand", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     let absent_placements: Vec<_> = runtime
         .placements
         .keys()
@@ -1315,20 +1524,73 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
         let owner = runtime.placements.remove(&entity).unwrap();
         runtime.abandon(&owner);
     }
-    for (entity, owner) in &runtime.placements {
-        if !runtime.prepared_resources.contains(owner)
-            && world.get::<PendingAssetProfile>(*entity).is_none()
-            && !super::lod::scene_pending(world, *entity)
-            && colliders_installed(world, *entity)
+    let mut open_placements = std::mem::take(&mut runtime.open_placements);
+    open_placements.retain(|entity| {
+        let Some(owner) = runtime.placements.get(entity) else {
+            return false;
+        };
+        if world.get::<PendingAssetProfile>(*entity).is_some()
+            || super::lod::scene_pending(world, *entity)
+            || !colliders_installed(world, *entity)
         {
+            return true;
+        }
+        if !runtime.prepared_resources.contains(owner) {
             runtime.ledger.mark_prepared(owner);
             runtime.prepared_resources.insert(owner.clone());
         }
+        false
+    });
+    runtime.open_placements = open_placements;
+    exp_marks.push(("exp/own_placements", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
+    // A terrain batch claim lasts while its chunk is being batched or draws its batches.
+    let mut ended = vec![];
+    for (&root, owner) in &runtime.terrain_batches {
+        if let Some(batches) = world.get::<super::lod::terrain_batching::LodTerrainBatches>(root) {
+            let watch = runtime.watches.get_mut(owner).unwrap();
+            if watch.demand.meshes.is_empty() {
+                watch.demand.meshes.extend(batches.mesh_ids());
+            }
+            if batches.is_activated() && !runtime.prepared_resources.contains(owner) {
+                runtime.ledger.mark_prepared(owner);
+                runtime.prepared_resources.insert(owner.clone());
+            }
+        } else if world
+            .get::<super::lod::terrain_batching::LodTerrainBatchTask>(root)
+            .is_none()
+            // Still pending: the task has been reserved for but its commands are not applied.
+            && world
+                .get::<super::lod::terrain_batching::PendingLodTerrainBatching>(root)
+                .is_none()
+        {
+            ended.push(root);
+        }
     }
+    for root in ended {
+        if let Some(owner) = runtime.terrain_batches.remove(&root) {
+            runtime.abandon(&owner);
+        }
+    }
+    exp_marks.push(("exp/own_batches", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     // Discover image loader IDs without taking a strong handle or triggering I/O.
-    for (resource, watch) in &mut runtime.watches {
-        if runtime.prepared_resources.contains(resource) && watch.orphaned_frame.is_none() {
-            continue;
+    #[cfg(test)]
+    for (resource, watch) in &runtime.watches {
+        assert!(
+            runtime.open_watches.contains(resource)
+                || (watch.orphaned_frame.is_none()
+                    && runtime.prepared_resources.contains(resource)),
+            "{resource} would never be visited again"
+        );
+    }
+    let mut open_watches = std::mem::take(&mut runtime.open_watches);
+    open_watches.retain(|resource| {
+        let Some(watch) = runtime.watches.get_mut(resource) else {
+            return false;
+        };
+        if watch.orphaned_frame.is_none() && runtime.prepared_resources.contains(resource) {
+            return false;
         }
         if let Some(path) = &watch.texture_path {
             let mut current: Vec<_> = world
@@ -1357,7 +1619,77 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
         watch.demand.images.dedup();
         watch.demand.materials.sort_unstable();
         watch.demand.materials.dedup();
+        true
+    });
+    runtime.open_watches = open_watches;
+    exp_marks.push(("exp/own_watches", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
+    for resource in runtime.ledger.orphan_keys() {
+        let Some(watch) = runtime.watches.get(resource) else {
+            info!(resource, "EXP orphan without watch");
+            continue;
+        };
+        let age = watch
+            .orphaned_frame
+            .map_or(u64::MAX, |frame| runtime.frame.saturating_sub(frame));
+        if age != 300 && age != u64::MAX {
+            continue;
+        }
+        let server = world.resource::<AssetServer>();
+        let presence = gpu
+            .as_ref()
+            .and_then(|snapshot| snapshot.presence_for(&watch.demand))
+            .map(|presence| presence.all_absent());
+        info!(
+            resource,
+            age,
+            unobserved = watch.unobserved_scenes.len(),
+            root_entity_alive = watch
+                .root_entity
+                .is_some_and(|entity| world.get_entity(entity).is_ok()),
+            root_scene = ?watch.root_scene.map(|id| (
+                world.resource::<Assets<WorldAsset>>().contains(id),
+                server.get_load_state(id).is_some(),
+            )),
+            meshes_alive = watch
+                .demand
+                .meshes
+                .iter()
+                .filter(|id| world.resource::<Assets<Mesh>>().contains(**id))
+                .count(),
+            images_alive = watch
+                .demand
+                .images
+                .iter()
+                .filter(|id| world.resource::<Assets<Image>>().contains(**id))
+                .count(),
+            images = watch.demand.images.len(),
+            cpu_absent = cpu_absent(world, watch),
+            gpu_absent = ?presence,
+            "EXP orphan stuck"
+        );
     }
+    let has_render_world = bridge.has_render_world();
+    let shared_orphans = runtime
+        .ledger
+        .orphan_keys()
+        .filter(|resource| {
+            runtime.watches.get(*resource).is_some_and(|watch| {
+                watch
+                    .orphaned_frame
+                    .is_some_and(|frame| runtime.frame.saturating_sub(frame) >= 2)
+                    && only_shared_images_remain(
+                        world,
+                        watch,
+                        gpu.as_ref()
+                            .and_then(|snapshot| snapshot.presence_for(&watch.demand)),
+                        has_render_world,
+                    )
+            })
+        })
+        .map(str::to_owned)
+        .collect();
+    runtime.shared_orphans = shared_orphans;
     let reclaim: Vec<_> = runtime
         .ledger
         .orphan_keys()
@@ -1381,15 +1713,23 @@ pub(super) fn observe_streaming_ownership(world: &mut World) {
             runtime.prepared_resources.remove(&resource);
         }
     }
+    // The loop above skipped exactly the prepared watches with an owner, and nothing since has
+    // prepared or orphaned one; reclaiming only removes.
     let demands = runtime
-        .watches
+        .open_watches
         .iter()
-        .filter(|(resource, watch)| {
-            watch.orphaned_frame.is_some() || !runtime.prepared_resources.contains(*resource)
-        })
-        .map(|(_, watch)| watch.demand.clone())
+        .filter_map(|resource| runtime.watches.get(resource))
+        .map(|watch| watch.demand.clone())
         .collect();
+    exp_marks.push(("exp/own_reclaim", exp_t.elapsed()));
+    let exp_t = std::time::Instant::now();
     bridge.replace_demands(runtime.frame, demands);
+    let _ = exp_t;
+    if let Some(mut profiler) = world.get_resource_mut::<crate::profiling::ProfilingState>() {
+        for (name, took) in exp_marks {
+            profiler.record_micros(name, took.as_micros() as u64);
+        }
+    }
     world.insert_resource(runtime);
 }
 

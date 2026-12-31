@@ -44,6 +44,7 @@ enum MeshPreparationRetrySystems {
 
 impl Plugin for MeshPreparationRetryPlugin {
     fn build(&self, app: &mut App) {
+        app.add_systems(Last, inspect_stuck);
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .init_resource::<PendingPreparations>()
@@ -82,6 +83,41 @@ impl Plugin for MeshPreparationRetryPlugin {
                         .before(RenderSystems::Cleanup),
                 );
         }
+    }
+}
+
+static STUCK: std::sync::Mutex<Vec<Entity>> = std::sync::Mutex::new(Vec::new());
+
+fn inspect_stuck(world: &mut World) {
+    let stuck = std::mem::take(&mut *STUCK.lock().unwrap());
+    for entity in stuck {
+        if world.get_entity(entity).is_err() {
+            info!(?entity, "EXP stuck source is gone");
+            continue;
+        }
+        let mut up = vec![];
+        let mut at = entity;
+        while let Some(parent) = world.get::<ChildOf>(at) {
+            at = parent.parent();
+            up.push(
+                world
+                    .get::<Name>(at)
+                    .map_or_else(|| "-".to_owned(), |n| n.to_string()),
+            );
+        }
+        info!(
+            ?entity,
+            name = ?world.get::<Name>(entity),
+            view = ?world.get::<ViewVisibility>(entity).map(|v| v.get()),
+            inherited = ?world.get::<InheritedVisibility>(entity).map(|v| v.get()),
+            ?up,
+            standard_material = world.get::<MeshMaterial3d<StandardMaterial>>(entity).is_some(),
+            children = world.get::<Children>(entity).map_or(0, |c| c.len()),
+            skinned = world.get::<bevy::mesh::skinning::SkinnedMesh>(entity).is_some(),
+            siblings = ?world.get::<ChildOf>(entity).and_then(|p| world.get::<Children>(p.parent())).map(|c| c.len()),
+            water = world.get::<MeshMaterial3d<crate::render::WaterMaterial>>(entity).is_some(),
+            "EXP stuck source"
+        );
     }
 }
 
@@ -431,6 +467,9 @@ fn publish_retry_readiness(
     resources: PreparationResources,
     bridge: Option<Res<crate::capture_frame::RetryReadiness>>,
     pipelines: Option<Res<bevy::render::render_resource::PipelineCache>>,
+    materials: Option<Res<bevy::pbr::RenderMaterialInstances>>,
+    bindings: Option<Res<bevy::pbr::RenderMaterialBindings>>,
+    mut stuck: Local<u32>,
 ) {
     let Some(bridge) = bridge else {
         return;
@@ -447,6 +486,72 @@ fn publish_retry_readiness(
         add_queue_candidates(&mut candidates, queues);
     }
     candidates.extend(pending.meshes.keys().copied());
+    let waiting = pipelines
+        .as_ref()
+        .map_or(0, |p| p.waiting_pipelines().count());
+    *stuck = if candidates.len() + waiting == 0 {
+        0
+    } else {
+        *stuck + 1
+    };
+    if *stuck == 400 {
+        *STUCK.lock().unwrap() = candidates.iter().take(4).map(|e| e.id()).collect();
+        info!(
+            entities = candidates.len(),
+            waiting, "EXP stuck preparation"
+        );
+        for entity in candidates.iter().take(6) {
+            let id = resources
+                .instances
+                .as_ref()
+                .and_then(|i| i.mesh_asset_id(*entity));
+            let which: Vec<_> = [
+                (
+                    "material",
+                    resources.material_pending.as_ref().map(|q| &q.0),
+                ),
+                ("prepass", resources.prepass_pending.as_ref().map(|q| &q.0)),
+                ("shadow", resources.shadow_pending.as_ref().map(|q| &q.0)),
+            ]
+            .into_iter()
+            .filter_map(|(name, queues)| {
+                let views: Vec<_> = queues?
+                    .iter()
+                    .filter(|(_, view)| {
+                        view.current_frame
+                            .iter()
+                            .chain(view.prev_frame.iter())
+                            .any(|(_, e)| e == entity)
+                    })
+                    .map(|(view, _)| *view)
+                    .collect();
+                (!views.is_empty()).then_some((name, views))
+            })
+            .collect();
+            info!(
+                ?entity,
+                ?id,
+                render_mesh = id.is_some_and(|id| resources.meshes.as_ref().is_some_and(|m| m.get(id).is_some())),
+                retry = pending.meshes.contains_key(entity),
+                material = ?materials.as_ref().map(|m| m.instances.get(entity).map(|i| i.asset_id)),
+                bindings = ?materials.as_ref().and_then(|m| m.instances.get(entity)).map(|i| bindings.as_ref().is_some_and(|b| b.contains_key(&i.asset_id))),
+                ?which,
+                "EXP stuck entity"
+            );
+        }
+        for id in pipelines.iter().flat_map(|p| p.waiting_pipelines()).take(6) {
+            let cached = pipelines.as_ref().unwrap().pipelines().nth(id);
+            info!(
+                id,
+                state = ?cached.map(|c| format!("{:?}", c.state)),
+                descriptor = ?cached.map(|c| match &c.descriptor {
+                    bevy::render::render_resource::PipelineDescriptor::RenderPipelineDescriptor(d) => format!("{:?} {:?}", d.label, d.vertex.shader_defs),
+                    bevy::render::render_resource::PipelineDescriptor::ComputePipelineDescriptor(d) => format!("{:?} {:?}", d.label, d.shader_defs),
+                }),
+                "EXP stuck pipeline"
+            );
+        }
+    }
     *bridge.0.lock().unwrap() =
         pipelines.map(|pipelines| candidates.len() + pipelines.waiting_pipelines().count());
 }

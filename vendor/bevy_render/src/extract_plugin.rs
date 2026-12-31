@@ -96,6 +96,10 @@ fn apply_extract_commands(render_world: &mut World) {
             .unwrap()
             .apply_deferred(render_world);
     });
+    // mudcrab: everything from here on may use the queue.
+    if let Some(mut tail) = render_world.get_resource_mut::<crate::renderer::FrameTail>() {
+        tail.join();
+    }
 }
 /// The simulation [`World`] of the application, stored as a resource.
 ///

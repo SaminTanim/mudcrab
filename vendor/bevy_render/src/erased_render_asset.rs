@@ -380,6 +380,23 @@ pub fn prepare_erased_assets<A: ErasedRenderAsset>(
 
     let mut param = param.into_inner();
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
+    // Local experiment: report assets that are prepared again and again.
+    let exp_name = core::any::type_name::<A>();
+    if std::env::var_os("MUDCRAB_EXP_PREPARE_LOG").is_some()
+        && exp_name.contains("WaterExtension")
+    {
+        static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 300 == 0 {
+            bevy_log::warn!(
+                "EXP water prepare: retried={} extracted={} added={} removed={} live={}",
+                queued_assets.len(),
+                extracted_assets.extracted.len(),
+                extracted_assets.added.len(),
+                extracted_assets.removed.len(),
+                render_assets.iter().count(),
+            );
+        }
+    }
     for (id, extracted_asset) in queued_assets {
         if extracted_assets.removed.contains(&id) || extracted_assets.added.contains(&id) {
             // skip previous frame's assets that have been removed or updated
