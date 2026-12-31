@@ -1253,3 +1253,72 @@ fn streamed_transforms_hold_over_rounds_of_reused_indices() {
         );
     }
 }
+
+/// Closing a window drops its surface during extraction. The frame tail thread may still present
+/// to that surface, and wgpu panics when a surface goes away first.
+#[test]
+fn a_closing_window_waits_for_the_frame_tail() {
+    use bevy::{
+        asset::AssetPlugin,
+        render::{
+            RenderApp,
+            extract_plugin::ExtractPlugin,
+            renderer::FrameTail,
+            view::{ExtractedWindows, WindowRenderPlugin, WindowSurfaces},
+        },
+        window::WindowClosing,
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        time::Duration,
+    };
+
+    let mut app = App::new();
+    app.add_plugins((
+        TaskPoolPlugin::default(),
+        AssetPlugin::default(),
+        ExtractPlugin::default(),
+    ));
+    app.init_asset::<bevy::shader::Shader>()
+        .add_message::<WindowClosing>()
+        .add_plugins(WindowRenderPlugin);
+    // Only extraction: rendering needs a GPU, and joins the thread by itself.
+    let render_app = app.sub_app_mut(RenderApp);
+    render_app.update_schedule = None;
+    render_app
+        .init_resource::<FrameTail>()
+        // Bevy creates these two when rendering starts.
+        .init_resource::<ExtractedWindows>()
+        .init_resource::<WindowSurfaces>();
+    let window = app.world_mut().spawn_empty().id();
+    app.update();
+
+    let present = |app: &mut App| {
+        let presented = Arc::new(AtomicBool::new(false));
+        let done = presented.clone();
+        app.sub_app_mut(RenderApp)
+            .world_mut()
+            .resource_mut::<FrameTail>()
+            .run(Box::new(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                done.store(true, Ordering::SeqCst);
+            }));
+        presented
+    };
+    let presented = present(&mut app);
+    app.update();
+    assert!(
+        !presented.load(Ordering::SeqCst),
+        "an ordinary extraction must not wait for the frame tail"
+    );
+    let presented = present(&mut app);
+    app.world_mut().write_message(WindowClosing { window });
+    app.update();
+    assert!(
+        presented.load(Ordering::SeqCst),
+        "the surface was removed while the frame tail could still present to it"
+    );
+}

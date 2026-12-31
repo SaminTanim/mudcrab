@@ -133,6 +133,7 @@ fn extract_windows(
     windows: Extract<Query<(Entity, &Window, &RawHandleWrapper, Option<&PrimaryWindow>)>>,
     mut removed: Extract<RemovedComponents<RawHandleWrapper>>,
     mut window_surfaces: ResMut<WindowSurfaces>,
+    tail: Option<ResMut<crate::renderer::FrameTail>>,
 ) {
     for (entity, window, handle, primary) in windows.iter() {
         if primary.is_some() {
@@ -194,6 +195,12 @@ fn extract_windows(
         }
     }
 
+    // mudcrab: the previous frame may still be presenting to a surface that goes away here.
+    if let Some(mut tail) = tail
+        && (!closing.is_empty() || !removed.is_empty())
+    {
+        tail.join();
+    }
     for closing_window in closing.read() {
         extracted_windows.remove(&closing_window.window);
         window_surfaces.remove(&closing_window.window);

@@ -1,7 +1,8 @@
 //! mudcrab: runs the end of a render frame (finish, submit, present) on its own thread.
 //!
 //! The render world goes back to the main world as soon as a frame is recorded, so extraction
-//! overlaps the driver's work. [`FrameTail::join`] runs before the next frame uses the queue.
+//! overlaps the driver's work. [`FrameTail::join`] runs before the next frame uses the queue, and
+//! before a window's surface goes away: the thread may still be presenting to it.
 use super::RenderQueue;
 use crate::render_resource::SurfaceTexture;
 use bevy_ecs::resource::Resource;
@@ -13,15 +14,8 @@ use wgpu::CommandBuffer;
 
 type Step = Box<dyn FnOnce() + Send>;
 
-struct Job {
-    queue: RenderQueue,
-    buffers: Box<dyn FnOnce() -> Vec<CommandBuffer> + Send>,
-    after_submit: Vec<Step>,
-    present: Vec<SurfaceTexture>,
-}
-
 struct Worker {
-    jobs: Sender<Job>,
+    jobs: Sender<Step>,
     done: Receiver<()>,
 }
 
@@ -56,11 +50,24 @@ impl FrameTail {
         buffers: Box<dyn FnOnce() -> Vec<CommandBuffer> + Send>,
         present: Vec<SurfaceTexture>,
     ) {
+        let after_submit = core::mem::take(self.after_submit.get_mut().unwrap());
+        self.run(Box::new(move || {
+            queue.submit(buffers());
+            for step in after_submit {
+                step();
+            }
+            for texture in present {
+                texture.present();
+            }
+        }));
+    }
+
+    /// Runs `job` on the frame tail thread, after the job before it. [`Self::join`] waits for it.
+    pub fn run(&mut self, job: Box<dyn FnOnce() + Send>) {
         self.join();
         self.deferring = false;
-        let after_submit = core::mem::take(self.after_submit.get_mut().unwrap());
         let worker = self.worker.get_or_insert_with(|| {
-            let (jobs, incoming) = channel::<Job>();
+            let (jobs, incoming) = channel::<Step>();
             let (finished, done) = channel();
             std::thread::Builder::new()
                 .name("frame tail".into())
@@ -68,14 +75,7 @@ impl FrameTail {
                     for job in incoming {
                         #[cfg(feature = "trace")]
                         let _span = bevy_log::info_span!("frame_tail").entered();
-                        let buffers = (job.buffers)();
-                        job.queue.submit(buffers);
-                        for step in job.after_submit {
-                            step();
-                        }
-                        for texture in job.present {
-                            texture.present();
-                        }
+                        job();
                         if finished.send(()).is_err() {
                             break;
                         }
@@ -88,12 +88,7 @@ impl FrameTail {
             .get_mut()
             .unwrap()
             .jobs
-            .send(Job {
-                queue,
-                buffers,
-                after_submit,
-                present,
-            })
+            .send(job)
             .expect("the frame tail thread stopped");
         self.in_flight = true;
     }
