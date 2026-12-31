@@ -1,7 +1,7 @@
 //! WRLD.RNAM projection from G01 of https://github.com/Mudcrab-Team/skyrim_decomp/pull/821.
 
 use super::{load_order::LoadOrder, records::RawRecord};
-use crate::records::source_identity::{header_runtime_id, resolve};
+use crate::records::source_identity::header_runtime_id;
 use rusqlite::{Connection, Result, params};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,12 +29,12 @@ type OmissionScope = (u32, Option<(i32, i32)>);
 
 #[derive(Debug, Default)]
 pub(crate) struct LargeReferences {
-    members: BTreeSet<(u32, Member)>,
+    /// The cell of each worldspace and reference, from the last plugin that lists it.
+    members: BTreeMap<(u32, u32), (i32, i32)>,
     removed: BTreeSet<u32>,
     omissions: BTreeMap<OmissionScope, usize>,
     malformed: usize,
     unresolved: usize,
-    overrides: usize,
 }
 
 fn word(bytes: &[u8]) -> Option<u32> {
@@ -69,34 +69,19 @@ impl LargeReferences {
     pub(crate) fn confirm_removed(&mut self, mut is_removed: impl FnMut(u32) -> bool) {
         self.removed.extend(
             self.members
-                .iter()
-                .map(|&(_, (_, _, id))| id)
+                .keys()
+                .map(|&(_, id)| id)
                 .filter(|&id| is_removed(id)),
         );
     }
 
-    pub(crate) fn collect(
-        &mut self,
-        record: &RawRecord,
-        source_id: u32,
-        supplier: usize,
-        order: &LoadOrder,
-    ) {
-        let source = resolve(b"WRLD", source_id, supplier, order);
-        let defining = source.original_owner.as_deref()
-            == Some(super::load_order::normalize_plugin_name(&order.names[supplier]).as_str());
+    /// Adds one plugin's lists. Call in load order.
+    ///
+    /// An override lists only the references that its own plugin edits, so its lists add to the
+    /// earlier ones. A reference it places in another cell leaves the earlier cell's list.
+    pub(crate) fn collect(&mut self, record: &RawRecord, supplier: usize, order: &LoadOrder) {
         for (tag, bytes) in &record.subrecords {
             if tag != b"RNAM" {
-                continue;
-            }
-            // STAND-IN(#913): Cross-plugin RNAM precedence is unverified. Publish defining
-            // memberships and count omitted override subrecords.
-            if !defining {
-                self.overrides += 1;
-                *self
-                    .omissions
-                    .entry((record.form_id, cell_key(bytes)))
-                    .or_default() += 1;
                 continue;
             }
             let Some(members) = members(bytes) else {
@@ -110,7 +95,7 @@ impl LargeReferences {
             for (x, y, raw_id) in members {
                 match header_runtime_id(b"REFR", raw_id, supplier, order) {
                     Some(id) if id != 0 => {
-                        self.members.insert((record.form_id, (x, y, id)));
+                        self.members.insert((record.form_id, id), (x, y));
                     }
                     _ => {
                         self.unresolved += 1;
@@ -138,7 +123,7 @@ impl LargeReferences {
             .map(|(&scope, &omitted)| (scope, (omitted, 0)))
             .collect();
         let mut removed = 0;
-        for &(world, (x, y, id)) in &self.members {
+        for (&(world, id), &(x, y)) in &self.members {
             if self.removed.contains(&id) {
                 removed += 1;
                 counts.entry((world, Some((x, y)))).or_default().1 += 1;
@@ -166,11 +151,11 @@ impl LargeReferences {
                 "large references: {removed} memberships confirmed removed by winning deleted REFRs"
             );
         }
-        if self.malformed + self.unresolved + self.overrides + missing > 0 {
+        if self.malformed + self.unresolved + missing > 0 {
             eprintln!(
                 "large references: omitted {} malformed RNAMs, {} unresolved FormIDs, \
-                 {} override RNAMs, and {missing} members without a projected world or reference",
-                self.malformed, self.unresolved, self.overrides
+                 and {missing} members without a projected world or reference",
+                self.malformed, self.unresolved
             );
         }
         Ok(())
@@ -232,23 +217,21 @@ mod tests {
             load_order: 2,
         };
         let mut projection = LargeReferences::default();
-        projection.collect(&record, 0x0100_0001, 2, &order);
+        projection.collect(&record, 2, &order);
         assert_eq!(
             projection.members,
             [
-                (record.form_id, (0, 0, 0x0100_0007)),
-                (record.form_id, (0, 0, 0x0100_0008))
+                ((record.form_id, 0x0100_0007), (0, 0)),
+                ((record.form_id, 0x0100_0008), (0, 0))
             ]
             .into()
         );
         assert_eq!(projection.unresolved, 1);
-        projection.collect(&record, 1, 2, &order);
-        assert_eq!(projection.overrides, 1);
         record.subrecords = vec![
             (b"RNAM".to_vec(), vec![0; 7]),
             (b"RNAM".to_vec(), vec![0; 3]),
         ];
-        projection.collect(&record, 0x0100_0001, 2, &order);
+        projection.collect(&record, 2, &order);
         let db = Connection::open_in_memory().unwrap();
         db.execute_batch(
             r#"CREATE TABLE worldspaces(id INTEGER PRIMARY KEY);
@@ -282,20 +265,103 @@ mod tests {
             counts,
             [
                 (record.form_id, None, None, 1),
-                (record.form_id, Some(0), Some(0), 4)
+                (record.form_id, Some(0), Some(0), 3)
             ]
         );
+    }
+
+    /// Three plugins that list references of one worldspace: its master, an override, and a light
+    /// plugin with a reference of its own.
+    #[test]
+    fn override_lists_add_to_the_master_and_the_last_placement_wins() {
+        use super::super::binary::PluginMetadata;
+        let masters = |names: &[&str]| names.iter().map(|&name| name.into()).collect();
+        let order = LoadOrder::from_metadata(
+            vec!["Base.esm".into(), "Update.esm".into(), "Light.esl".into()],
+            vec![
+                PluginMetadata::default(),
+                PluginMetadata {
+                    masters: masters(&["Base.esm"]),
+                    ..Default::default()
+                },
+                PluginMetadata {
+                    masters: masters(&["Base.esm", "Update.esm"]),
+                    flags: 0x200,
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        let cell = |x: u8| [0, 0, x, 0];
+        let lists = |lists: &[([u8; 4], &[(u32, [u8; 4])])]| RawRecord {
+            form_id: 60,
+            record_type: *b"WRLD",
+            flags: 0,
+            subrecords: lists
+                .iter()
+                .map(|&(key, tuples)| (b"RNAM".to_vec(), rnam(key, tuples)))
+                .collect(),
+            cell_form_id: None,
+            worldspace_form_id: None,
+            load_order: 0,
+        };
+        let mut projection = LargeReferences::default();
+        projection.collect(
+            &lists(&[
+                (cell(1), &[(7, cell(1)), (8, cell(1)), (9, cell(1))]),
+                (cell(3), &[(10, cell(3))]),
+            ]),
+            0,
+            &order,
+        );
+        projection.collect(
+            &lists(&[
+                // Repeats one member, as Update.esm does for Riverwood, and adds its own.
+                (cell(1), &[(8, cell(1)), (0x0100_0020, cell(1))]),
+                // Moves 9 here. The tuple for 7 names another cell, so it is not a member.
+                (cell(2), &[(9, cell(2)), (7, cell(1))]),
+            ]),
+            1,
+            &order,
+        );
+        projection.collect(
+            &lists(&[(cell(2), &[(0x0200_0801, cell(2)), (0x0100_0021, cell(2))])]),
+            2,
+            &order,
+        );
+        let light = header_runtime_id(b"REFR", 0x0200_0801, 2, &order).unwrap();
+        assert_eq!(light >> 24, 0xfe, "{light:08x}");
+        assert_eq!(
+            projection.members,
+            [
+                ((60, 7), (1, 0)),
+                ((60, 8), (1, 0)),
+                ((60, 9), (2, 0)),
+                ((60, 10), (3, 0)),
+                ((60, 0x0100_0020), (1, 0)),
+                ((60, 0x0100_0021), (2, 0)),
+                ((60, light), (2, 0)),
+            ]
+            .into()
+        );
+        assert!(projection.omissions.is_empty());
+
+        // A list that cannot be read still leaves its cell incomplete.
+        let mut broken = lists(&[]);
+        broken.subrecords = vec![(b"RNAM".to_vec(), [&cell(3)[..], &[1, 0, 0, 0]].concat())];
+        projection.collect(&broken, 1, &order);
+        assert_eq!(projection.omissions, [((60, Some((3, 0))), 1)].into());
     }
 
     #[test]
     fn winning_deleted_references_are_removed_without_hiding_unknown_members() {
         let mut projection = LargeReferences {
             members: [
-                (60, (1, 0, 7)),
-                (60, (1, 0, 8)),
-                (60, (2, 0, 9)),
-                (60, (3, 0, 10)),
-                (60, (3, 0, 11)),
+                ((60, 7), (1, 0)),
+                ((60, 8), (1, 0)),
+                ((60, 9), (2, 0)),
+                ((60, 10), (3, 0)),
+                ((60, 11), (3, 0)),
             ]
             .into(),
             ..Default::default()

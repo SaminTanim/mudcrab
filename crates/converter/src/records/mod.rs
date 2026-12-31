@@ -1273,7 +1273,7 @@ fn read_plugins_with_prepared(
             if record.record_type == *b"WRLD" && !deleted {
                 result
                     .large_references
-                    .collect(&record.to_raw_record(), source_id, index, order);
+                    .collect(&record.to_raw_record(), index, order);
             }
             recovery.record_default_object(&record);
             if deleted {

@@ -945,7 +945,9 @@ field `object_atlases` maps each atlas path to its SHA-256.
 
 #### Large-reference membership (`large_references`)
 
-This additive projection stores the defining plugin's filtered `WRLD.RNAM` membership.
+This additive projection stores the filtered `WRLD.RNAM` membership of every selected plugin.
+An override lists only the references that its own plugin edits, so its lists add to the earlier
+ones in load order. A reference that a later plugin lists in another cell belongs to that cell only.
 The importer remaps each FormID in the supplying plugin's load order and accepts tuples whose
 header and placement cell keys match. It omits and counts malformed or unresolved input.
 The cell coordinates describe the placement bucket, including when the reference's parent
@@ -984,7 +986,8 @@ CREATE TABLE IF NOT EXISTS large_reference_omissions (
 ```
 
 The engine requires both tables for promotion and preserves marked object LOD for incomplete
-buckets. The schema version is unchanged.
+buckets. The schema version is unchanged. Packs made before override lists were merged count each
+override subrecord as omitted, which keeps object LOD in those buckets; a new conversion fixes them.
 
 ---
 

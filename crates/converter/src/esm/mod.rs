@@ -546,7 +546,7 @@ impl EsmParser {
                 sources.insert(remapped_source_id, (source_id, out_of_range));
                 let id = record.form_id;
                 if record.record_type == *b"WRLD" && !record.is_deleted() {
-                    large_references.collect(&record, source_id, priority, order);
+                    large_references.collect(&record, priority, order);
                 }
                 let previous_layout = room_link_layouts.remove(&id);
                 if let Some(layout) = room_link_layout {

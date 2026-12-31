@@ -19,7 +19,7 @@ use crate::{
     esm::{
         binary::{parse_plugin_metadata, read_world_rnam},
         large_references::members,
-        load_order::{LoadOrder, normalize_plugin_name},
+        load_order::LoadOrder,
     },
     lod::{
         near_match::FileIndex,
@@ -30,7 +30,7 @@ use crate::{
         retail_terrain_source::{BlockId, Kind, canonical_path, classify},
         reuse::LodManifest,
     },
-    records::source_identity::{header_runtime_id, resolve},
+    records::source_identity::header_runtime_id,
 };
 use color_eyre::{
     Result,
@@ -1527,12 +1527,11 @@ struct RnamUnits {
     memberships: u64,
     unresolved: u64,
     malformed: u64,
-    overrides: u64,
 }
 
 impl RnamUnits {
     fn total(self) -> u64 {
-        self.memberships + self.unresolved + self.malformed + self.overrides
+        self.memberships + self.unresolved + self.malformed
     }
 }
 
@@ -1553,8 +1552,8 @@ struct RnamRetail {
 }
 
 /// Counts the WRLD `RNAM` memberships of the selected plugins, in the same units the converter's
-/// omission table uses: one unit per qualifying tuple, one per malformed defining `RNAM`, and one
-/// per override `RNAM` subrecord.
+/// omission table uses: one unit per listed reference, whichever plugins list it, one per
+/// unresolved tuple and one per malformed `RNAM`.
 fn retail_rnam(data: &Path, plugins: &[(String, i64)]) -> Result<RnamRetail> {
     ensure!(!plugins.is_empty(), "the pack lists no selected plugins");
     let mut names = Vec::with_capacity(plugins.len());
@@ -1570,12 +1569,11 @@ fn retail_rnam(data: &Path, plugins: &[(String, i64)]) -> Result<RnamRetail> {
     }
     let order = LoadOrder::from_metadata(names, metadata)?;
     let mut worlds: BTreeMap<RnamWorld, RnamUnits> = BTreeMap::new();
-    let mut memberships: BTreeMap<RnamWorld, BTreeSet<(i32, i32, u32)>> = BTreeMap::new();
+    let mut memberships: BTreeMap<RnamWorld, BTreeSet<u32>> = BTreeMap::new();
     let mut labels: BTreeMap<u32, String> = BTreeMap::new();
     let mut unattributed = 0u64;
     let mut selected = BTreeSet::new();
     for (supplier, path) in paths.iter().enumerate() {
-        let defining_name = normalize_plugin_name(&order.names[supplier]);
         let scan = read_world_rnam(path)?;
         if scan.incomplete {
             color_eyre::eyre::bail!(
@@ -1584,10 +1582,6 @@ fn retail_rnam(data: &Path, plugins: &[(String, i64)]) -> Result<RnamRetail> {
             );
         }
         for record in scan.worlds {
-            let defining = resolve(b"WRLD", record.form_id, supplier, &order)
-                .original_owner
-                .as_deref()
-                == Some(defining_name.as_str());
             let runtime = header_runtime_id(b"WRLD", record.form_id, supplier, &order);
             let editor_id = record.editor_id.map(|id| id.to_ascii_lowercase());
             let world = match (runtime, editor_id) {
@@ -1603,23 +1597,18 @@ fn retail_rnam(data: &Path, plugins: &[(String, i64)]) -> Result<RnamRetail> {
                 }
                 (None, None) => {
                     for rnam in &record.rnam {
-                        unattributed += units_for(rnam, defining);
+                        unattributed += units_for(rnam);
                     }
                     continue;
                 }
             };
             let entry = worlds.entry(world.clone()).or_default();
             for rnam in &record.rnam {
-                if !defining {
-                    entry.overrides += 1;
-                } else if let Some(found) = members(rnam) {
-                    for (x, y, raw_id) in found {
+                if let Some(found) = members(rnam) {
+                    for (_, _, raw_id) in found {
                         match header_runtime_id(b"REFR", raw_id, supplier, &order) {
                             Some(id) if id != 0 => {
-                                memberships
-                                    .entry(world.clone())
-                                    .or_default()
-                                    .insert((x, y, id));
+                                memberships.entry(world.clone()).or_default().insert(id);
                             }
                             _ => entry.unresolved += 1,
                         }
@@ -1641,10 +1630,7 @@ fn retail_rnam(data: &Path, plugins: &[(String, i64)]) -> Result<RnamRetail> {
     })
 }
 
-fn units_for(rnam: &[u8], defining: bool) -> u64 {
-    if !defining {
-        return 1;
-    }
+fn units_for(rnam: &[u8]) -> u64 {
     members(rnam).map_or(1, |members| {
         u64::try_from(members.count()).unwrap_or(u64::MAX)
     })
@@ -3272,7 +3258,8 @@ mod tests {
         write_plugin_with(data, Some(b"W\0"), &[(7, [0; 4])]);
     }
 
-    /// A master WLRD with an EDID and an override of the same FormID without one.
+    /// A master WRLD with an EDID and an override of the same FormID without one. The override
+    /// repeats the master's member and adds one.
     fn write_override_plugin_pair(data: &Path) {
         let master_world = record(
             b"WRLD",
@@ -3287,7 +3274,11 @@ mod tests {
             [record(b"TES4", 0, &[]), master_world].concat(),
         )
         .unwrap();
-        let override_world = record(b"WRLD", 1, &[(b"RNAM", rnam([0; 4], &[(7, [0; 4])]))]);
+        let override_world = record(
+            b"WRLD",
+            1,
+            &[(b"RNAM", rnam([0; 4], &[(7, [0; 4]), (8, [0; 4])]))],
+        );
         let header = record(b"TES4", 0, &[(b"MAST", b"Test.esm\0".to_vec())]);
         fs::write(data.join("Override.esm"), [header, override_world].concat()).unwrap();
     }
@@ -3335,11 +3326,8 @@ mod tests {
             )
             .unwrap();
         connection
-            .execute("INSERT INTO large_references VALUES (1, 0, 0, 7)", [])
-            .unwrap();
-        connection
             .execute(
-                "INSERT INTO large_reference_omissions VALUES (1, NULL, NULL, 1, 0)",
+                "INSERT INTO large_references VALUES (1, 0, 0, 7), (1, 0, 0, 8)",
                 [],
             )
             .unwrap();
@@ -3353,8 +3341,8 @@ mod tests {
         let report = check(data.path(), pack.path());
         let row = row(&report, "large_reference", "W", None);
         assert_eq!(row.retail, Some(2), "{:#?}", row);
-        assert_eq!(row.pack, Some(1));
-        assert_eq!(row.explained, Some(1));
+        assert_eq!(row.pack, Some(2));
+        assert_eq!(row.explained, Some(0));
         assert_eq!(row.status, Status::Balanced);
     }
 
